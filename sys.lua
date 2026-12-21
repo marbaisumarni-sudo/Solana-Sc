@@ -1,4 +1,4 @@
--- SYS v18 · deteksi pohon di depan · mutasi BillboardGui · teleport jauh
+-- SYS v19 · v17 base + mutasi baca BillboardGui + teleport jauh + auto-swing sekali
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
@@ -13,7 +13,7 @@ pcall(function()
     if ok and hui then roots[#roots + 1] = hui end
     local pg = LP:FindFirstChild("PlayerGui")
     if pg then roots[#roots + 1] = pg end
-    local okc, cg = pcall(game:GetService, game, "CoreGui")
+    local okc, cg = pcall(game.GetService, game, "CoreGui")
     if okc and cg then roots[#roots + 1] = cg end
     for _, root in ipairs(roots) do
         for _, nm in ipairs({"Overlay", "GaugeFarm"}) do
@@ -203,6 +203,7 @@ make_drag(main, header)
 make_drag(fab, fab)
 
 local Core = {}
+
 local function boot()
     local S = {
         pick = false, afk = false,
@@ -223,7 +224,7 @@ local function boot()
         stat_zone_advances = 0, stat_collect_fails = 0,
         dbg_cache = 0, dbg_fruits = 0, dbg_str = 0, dbg_blk = 0,
         dbg_phase = "idle", dbg_tgt = "-", dbg_last = "-", dbg_zone = "-",
-        dbg_tgt_pos = nil, dbg_pick = "-", dbg_mut = "-",
+        dbg_tgt_pos = nil, dbg_mut = "-",
     }
 
     local ZONES = {
@@ -291,7 +292,7 @@ local function boot()
     local AXE_KW = {
         "axe","kapak","sabit","golok","pisau","palu","parang","pangkas","cangkul","pickaxe","tebas",
     }
-    local SWING_KW = {"ayunan otomatis","auto swing","autoswing","klik untuk memulai","auto chop"}
+    local SWING_LABEL = "ayunan otomatis"
 
     local firetouch         = firetouchinterest or (getgenv and getgenv().firetouchinterest)
     local firesignal_fn     = firesignal or (getgenv and getgenv().firesignal)
@@ -313,7 +314,7 @@ local function boot()
     end
 
     local function has_training_kw(inst)
-        local function check_str(s)
+        local function chk(s)
             if typeof(s) ~= "string" or s == "" then return false end
             local lower = s:lower()
             for _, k in ipairs(TRAINING_KW) do
@@ -321,13 +322,12 @@ local function boot()
             end
             return false
         end
-        if check_str(inst.Name) then return true end
+        if chk(inst.Name) then return true end
         local p = inst.Parent
-        local depth = 0
-        while p and p ~= workspace and depth < 4 do
-            if check_str(p.Name) then return true end
-            p = p.Parent
-            depth = depth + 1
+        local d = 0
+        while p and p ~= workspace and d < 4 do
+            if chk(p.Name) then return true end
+            p = p.Parent; d = d + 1
         end
         return false
     end
@@ -390,10 +390,9 @@ local function boot()
     end
 
     local function find_trunk(model)
-        local best = nil
         local parts = grab_parts(model)
         if #parts == 0 then return nil end
-
+        local best
         for _, p in ipairs(parts) do
             local pn = p.Name:lower()
             if pn:find("trunk", 1, true) or pn:find("batang", 1, true)
@@ -403,11 +402,9 @@ local function boot()
             end
         end
         if best then return best end
-
         local pr, cl = grab_prompt(model), grab_click(model)
         if pr and pr.Parent and pr.Parent:IsA("BasePart") then return pr.Parent end
         if cl and cl.Parent and cl.Parent:IsA("BasePart") then return cl.Parent end
-
         local bestscore = -math.huge
         for _, p in ipairs(parts) do
             if p.Transparency < 0.95 and p.Size.Magnitude < 200 then
@@ -426,8 +423,7 @@ local function boot()
             return ok and piv or model.Position
         end
         local pos = trunk.Position
-        local bottom = pos.Y - trunk.Size.Y * 0.5
-        return Vector3.new(pos.X, bottom + 2.5, pos.Z)
+        return Vector3.new(pos.X, pos.Y - trunk.Size.Y * 0.5 + 2.5, pos.Z)
     end
 
     local function get_strength()
@@ -445,7 +441,6 @@ local function boot()
         return 0
     end
 
-    -- ZONA: cocokkan Zona N -> ZONES[N] atau nama buah di token pertama
     local function match_zone_string(s)
         if typeof(s) ~= "string" or s == "" then return nil end
         local lower = s:lower()
@@ -500,46 +495,38 @@ local function boot()
         return false
     end
 
-    -- MUTASI: baca atribut + nama model + teks BillboardGui/SurfaceGui + tag di dalamnya
     local function mutations_of(model)
         local found = {}
-        local hay_parts = { tostring(model.Name) }
-        for _, k in ipairs({"Mutation","Mutations","Mut","Effect","Element","Type","Rarity","Trait","Modifier"}) do
+        local hp = { tostring(model.Name) }
+        for _, k in ipairs({"Mutation","Mutations","Mut","Effect","Element","Rarity","Trait","Modifier"}) do
             local v = model:GetAttribute(k)
-            if v ~= nil then hay_parts[#hay_parts + 1] = tostring(v) end
+            if v ~= nil then hp[#hp + 1] = tostring(v) end
         end
         for _, c in ipairs(model:GetChildren()) do
             if c:IsA("StringValue") or c:IsA("IntValue") or c:IsA("NumberValue") then
-                hay_parts[#hay_parts + 1] = c.Name
-                hay_parts[#hay_parts + 1] = tostring(c.Value)
-            end
-            if c:IsA("Model") or c:IsA("Folder") then
-                hay_parts[#hay_parts + 1] = c.Name
-                for _, k in ipairs({"Mutation","Mutations","Mut","Effect"}) do
-                    local v = c:GetAttribute(k)
-                    if v ~= nil then hay_parts[#hay_parts + 1] = tostring(v) end
-                end
-            end
-            if c:IsA("BillboardGui") or c:IsA("SurfaceGui") then
+                hp[#hp + 1] = c.Name
+                hp[#hp + 1] = tostring(c.Value)
+            elseif c:IsA("Model") or c:IsA("Folder") then
+                hp[#hp + 1] = c.Name
+            elseif c:IsA("BillboardGui") or c:IsA("SurfaceGui") then
                 local ok, descs = pcall(function() return c:GetDescendants() end)
                 if ok then
                     for _, d in ipairs(descs) do
                         if d:IsA("TextLabel") then
-                            hay_parts[#hay_parts + 1] = tostring(d.Text or "")
+                            hp[#hp + 1] = tostring(d.Text or "")
                         end
                     end
                 end
             end
         end
         for _, d in ipairs(grab_parts(model)) do
+            hp[#hp + 1] = d.Name
             for _, k in ipairs({"Mutation","Mutations","Mut","Effect"}) do
                 local v = d:GetAttribute(k)
-                if v ~= nil then hay_parts[#hay_parts + 1] = tostring(v) end
+                if v ~= nil then hp[#hp + 1] = tostring(v) end
             end
-            local pn = tostring(d.Name or "")
-            if #pn > 0 then hay_parts[#hay_parts + 1] = pn end
         end
-        local hay = table.concat(hay_parts, " "):lower()
+        local hay = table.concat(hp, " "):lower()
         for _, m in ipairs(MUTATIONS) do
             if hay:find(m:lower(), 1, true) then found[m] = true end
         end
@@ -595,7 +582,6 @@ local function boot()
         return false
     end
 
-    -- Pohon: nama tree/pohon ATAU has ProximityPrompt ATAU ClickDetector ATAU nama buah + ada part
     local function is_tree_core(inst)
         if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
         if has_bad_kw(inst.Name) then return false end
@@ -607,7 +593,6 @@ local function boot()
         local nm = inst.Name:lower()
         if (nm:find("tree", 1, true) or nm:find("pohon", 1, true)) and grab_part(inst) then return true end
         if (grab_prompt(inst) or grab_click(inst)) and max_part_size(inst) > 4 then return true end
-        -- fallback: nama buah + punya part tinggi (batang)
         if has_any(inst.Name, TREE_KW) and max_part_size(inst) > 6 then return true end
         return false
     end
@@ -615,11 +600,11 @@ local function boot()
     local function is_tree(inst)
         if not is_tree_core(inst) then return false end
         if inst:IsA("Model") then
-            local tree_children = 0
+            local count = 0
             for _, c in ipairs(inst:GetChildren()) do
                 if (c:IsA("Model") or c:IsA("BasePart")) and is_tree_core(c) then
-                    tree_children = tree_children + 1
-                    if tree_children >= 2 then return false end
+                    count = count + 1
+                    if count >= 2 then return false end
                 end
             end
         end
@@ -774,43 +759,34 @@ local function boot()
     end
 
     local swing_state_known = false
-    local swing_last_click = 0
 
     local function find_swing_button()
-        local found_btn = nil
-        local function check_container(root)
-            if not root or found_btn then return end
+        local found = nil
+        local function scan_gui(root)
+            if not root or found then return end
             local ok, descs = pcall(function() return root:GetDescendants() end)
             if not ok then return end
             for _, d in ipairs(descs) do
-                if d:IsA("TextLabel") or d:IsA("TextButton") or d:IsA("ImageButton") then
+                if d:IsA("TextLabel") then
                     local txt = ""
                     pcall(function() txt = tostring(d.Text or "") end)
-                    local lower = txt:lower()
-                    local match = false
-                    for _, k in ipairs(SWING_KW) do
-                        if lower:find(k, 1, true) then match = true; break end
-                    end
-                    if match then
-                        local btn = d
-                        if not btn:IsA("GuiButton") then
-                            local p = d.Parent
-                            if p and p:IsA("GuiButton") then btn = p end
-                        end
-                        if btn and btn:IsA("GuiButton") then
-                            found_btn = btn
+                    if txt:lower():find(SWING_LABEL, 1, true) then
+                        local p = d.Parent
+                        while p and not p:IsA("GuiObject") do p = p.Parent end
+                        if p then
+                            found = p
                             return
                         end
                     end
                 end
             end
         end
-        check_container(LP:FindFirstChild("PlayerGui"))
-        check_container(workspace)
-        return found_btn
+        scan_gui(LP:FindFirstChild("PlayerGui"))
+        scan_gui(workspace)
+        return found
     end
 
-    local function click_button(btn)
+    local function click_gui_object(btn)
         if not (btn and btn.Parent) then return false end
         local ok, ap, asz = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
         if ok and ap and asz and asz.X > 4 and asz.Y > 4 then
@@ -826,33 +802,17 @@ local function boot()
                 return true
             end
         end
-        if firesignal_fn then
-            local ok_f = pcall(firesignal_fn, btn.MouseButton1Click)
-            if ok_f then return true end
-        end
-        if getconnections_fn then
-            local ok_c, conns = pcall(getconnections_fn, btn.MouseButton1Click)
-            if ok_c and conns then
-                for _, c in ipairs(conns) do
-                    if c.Function then pcall(c.Function) end
-                end
-                return true
-            end
-        end
+        if firesignal_fn then pcall(firesignal_fn, btn.MouseButton1Click); return true end
         return false
     end
 
     local function ensure_swing_on()
+        if swing_state_known then return false end
         local btn = find_swing_button()
         if not btn then return false end
-        local now = os.clock()
-        if not swing_state_known or (now - swing_last_click) > 15 then
-            click_button(btn)
-            swing_state_known = true
-            swing_last_click = now
-            return true
-        end
-        return false
+        click_gui_object(btn)
+        swing_state_known = true
+        return true
     end
 
     local function safe_dest(dest)
@@ -894,44 +854,30 @@ local function boot()
         return true
     end
 
-    -- TELEPORT JAUH: PivotTo + unanchored + zero velocity + clamp nonaktif sementara
     local function teleport_to(target_pos, alive)
         if not alive() then return false end
         local char, hrp = get_char(), get_hrp()
         if not char or not hrp then return false end
         local cf = CFrame.new(target_pos + Vector3.new(0, 3.5, 0))
-
-        local clamp_saved = S.ac_velocity_clamp
+        local saved_clamp = S.ac_velocity_clamp
         S.ac_velocity_clamp = false
-
-        for attempt = 1, 3 do
-            if not alive() then S.ac_velocity_clamp = clamp_saved; return false end
+        for _ = 1, 3 do
+            if not alive() then S.ac_velocity_clamp = saved_clamp; return false end
             pcall(function() hrp.Anchored = false end)
             pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
             pcall(function() hrp.AssemblyAngularVelocity = Vector3.zero end)
-            pcall(function() hrp.Velocity = Vector3.zero end)
-
-            if char.PivotTo then
-                pcall(function() char:PivotTo(cf) end)
-            end
-            hrp.CFrame = cf
-
-            -- tunggu physics settle 0.1s, force ulang kalau meleset
-            task.wait(0.1)
+            if char.PivotTo then pcall(function() char:PivotTo(cf) end) end
+            pcall(function() hrp.CFrame = cf end)
+            task.wait(0.08)
             hrp = get_hrp()
-            if not hrp then S.ac_velocity_clamp = clamp_saved; return false end
-            local dist = (hrp.Position - cf.Position).Magnitude
-            if dist < 5 then
+            if not hrp then S.ac_velocity_clamp = saved_clamp; return false end
+            if (hrp.Position - cf.Position).Magnitude < 5 then
                 pcall(function() hrp.AssemblyLinearVelocity = Vector3.zero end)
-                S.ac_velocity_clamp = clamp_saved
+                S.ac_velocity_clamp = saved_clamp
                 return true
             end
-            -- masih jauh? coba lagi dengan CFrame langsung
-            pcall(function() hrp.CFrame = cf end)
-            task.wait(0.05)
         end
-
-        S.ac_velocity_clamp = clamp_saved
+        S.ac_velocity_clamp = saved_clamp
         hrp = get_hrp()
         if not hrp then return false end
         return (hrp.Position - cf.Position).Magnitude < 8
@@ -994,7 +940,6 @@ local function boot()
     local function try_pickup(entry)
         if fruit_gone(entry) then return true end
         local char = get_char(); if not char then return false end
-
         if firetouch and entry.parts then
             local char_parts = grab_parts(char)
             for _, cp in ipairs(char_parts) do
@@ -1011,13 +956,11 @@ local function boot()
             task.wait(0.15)
             if fruit_gone(entry) then return true end
         end
-
         face_pos(entry.part.Position)
         if vim_click_world(entry.part.Position) then
             task.wait(0.2)
             if fruit_gone(entry) then return true end
         end
-
         if entry.click and entry.click.Parent then
             if firesignal_fn then
                 local ok = pcall(firesignal_fn, entry.click.MouseClick)
@@ -1037,7 +980,6 @@ local function boot()
                 end
             end
         end
-
         if entry.prompt and entry.prompt.Parent then
             local ok = pcall(function()
                 entry.prompt:InputHoldBegin()
@@ -1049,7 +991,6 @@ local function boot()
                 if fruit_gone(entry) then return true end
             end
         end
-
         local hum = get_hum()
         if hum then
             local p = entry.part.Position
@@ -1057,7 +998,6 @@ local function boot()
             task.wait(0.4)
             if fruit_gone(entry) then return true end
         end
-
         return fruit_gone(entry)
     end
 
@@ -1127,17 +1067,16 @@ local function boot()
     end
 
     local function advance_zone(str, now, from_pos)
-        local zones_seen, zdata = {}, {}
+        local seen, data = {}, {}
         for _, t in ipairs(tree_cache) do
-            if t.part.Parent and tree_ok(t, str, now) and not zones_seen[t.zone] then
-                zones_seen[t.zone] = true
-                local d = (t.part.Position - from_pos).Magnitude
-                zdata[#zdata + 1] = { zone = t.zone, d = d }
+            if t.part.Parent and tree_ok(t, str, now) and not seen[t.zone] then
+                seen[t.zone] = true
+                data[#data + 1] = { zone = t.zone, d = (t.part.Position - from_pos).Magnitude }
             end
         end
-        if #zdata == 0 then return nil end
-        table.sort(zdata, function(a, b) return a.d < b.d end)
-        return zdata[1].zone
+        if #data == 0 then return nil end
+        table.sort(data, function(a, b) return a.d < b.d end)
+        return data[1].zone
     end
 
     local function find_tree_in_zone(z, str, now)
@@ -1146,8 +1085,7 @@ local function boot()
         local best, best_d = nil, math.huge
         for _, t in ipairs(tree_cache) do
             if t.zone == z and t.part.Parent and tree_ok(t, str, now) then
-                local gp = ground_point(t.model)
-                local d = (gp - me).Magnitude
+                local d = (ground_point(t.model) - me).Magnitude
                 if d < best_d then best_d = d; best = t end
             end
         end
@@ -1172,15 +1110,13 @@ local function boot()
         local now = os.clock()
         local me = hrp.Position
         local best, best_d = nil, math.huge
-        local radius_player = 15
-        local radius_chop = 35
         for _, f in ipairs(fruit_cache) do
             if f.part.Parent and not fruit_failed(f.model, now) then
                 local pos = f.part.Position
-                local near_player = (pos - me).Magnitude <= radius_player
-                local near_chop = last_chop_pos and (pos - last_chop_pos).Magnitude <= radius_chop
+                local near_p = (pos - me).Magnitude <= 15
+                local near_c = last_chop_pos and (pos - last_chop_pos).Magnitude <= 35
                    and (now - last_chop_at) < 15
-                if near_player or near_chop then
+                if near_p or near_c then
                     local d = (pos - me).Magnitude
                     if d < best_d then best_d = d; best = f end
                 end
@@ -1253,10 +1189,9 @@ local function boot()
             S.dbg_fruits = #fruit_cache
             S.dbg_zone = (S.active_zone == "auto") and (zone_locked or "-") or S.active_zone
 
-            if os.clock() - swing_last_click > 15 then ensure_swing_on() end
-
             if phase == "idle" then
                 if os.clock() < base_wait then task.wait(0.1) continue end
+                ensure_swing_on()
                 if S.ground_priority then
                     local f = find_nearby_fruit()
                     if f then
@@ -1288,7 +1223,8 @@ local function boot()
                     if t then
                         target, phase = t, "to_tree"
                         local gp = ground_point(t.model)
-                        S.dbg_tgt, S.dbg_tgt_pos = t.zone .. " - " .. t.model.Name, gp
+                        S.dbg_tgt = t.zone .. " - " .. t.model.Name .. " [" .. (t.mut_str or "-") .. "]"
+                        S.dbg_tgt_pos = gp
                         S.dbg_mut = t.mut_str or "-"
                         continue
                     end
@@ -1303,11 +1239,10 @@ local function boot()
                 dir = Vector3.new(dir.X, 0, dir.Z)
                 if dir.Magnitude < 0.1 then dir = Vector3.new(1, 0, 0) end
                 local dest = safe_dest(gp + dir.Unit * 2.5)
-                local arrived = move_player(dest, alive, 2.5)
-                if arrived then
+                if move_player(dest, alive, 2.5) then
                     local hrp2 = get_hrp()
-                    local final_dist = hrp2 and (hrp2.Position - dest).Magnitude or 999
-                    if final_dist < 7 then
+                    local fdist = hrp2 and (hrp2.Position - dest).Magnitude or 999
+                    if fdist < 7 then
                         task.wait(0.08)
                         equip_tool()
                         face_pos(gp)
@@ -1340,6 +1275,7 @@ local function boot()
                     S.stat_fail_chops = S.stat_fail_chops + 1
                     S.dbg_last = "no drop"
                     failed_trees[ctx.model] = os.clock()
+                    swing_state_known = false
                     chop_ctx = nil
                     phase = "idle"
                 else
@@ -1364,8 +1300,7 @@ local function boot()
 
             elseif phase == "to_fruit" then
                 if not (target and target.part and target.part.Parent) then target, phase = nil, "idle"; continue end
-                local dest = target.part.Position
-                move_player(dest, alive, 2.0)
+                move_player(target.part.Position, alive, 2.0)
                 phase = "collect"
 
             elseif phase == "collect" then
@@ -1375,18 +1310,15 @@ local function boot()
                 if ok1 or not ref.Parent then
                     S.stat_picks = S.stat_picks + 1
                     S.dbg_last = "picked:multi"
-                    S.dbg_pick = "multi"
                 else
                     if touch_fallback(target, alive) then
                         S.stat_picks = S.stat_picks + 1
                         S.stat_touch_fallback = S.stat_touch_fallback + 1
                         S.dbg_last = "picked:fallback"
-                        S.dbg_pick = "fallback"
                     else
                         S.stat_collect_fails = S.stat_collect_fails + 1
                         failed_fruits[target.model] = os.clock()
                         S.dbg_last = "collect-fail:" .. tostring(ref.Name)
-                        S.dbg_pick = "fail"
                         swing_state_known = false
                     end
                 end
@@ -1446,8 +1378,6 @@ local function boot()
         return list
     end
 
-    local function click_gui(btn) return click_button(btn) end
-
     local function afk_action()
         local char = get_char(); if not char then return end
         local hum = char:FindFirstChildOfClass("Humanoid")
@@ -1469,7 +1399,7 @@ local function boot()
                 if S.afk_mult then
                     for _, m in ipairs(scan_multipliers()) do
                         if not alive() then break end
-                        if click_gui(m.btn) then
+                        if click_gui_object(m.btn) then
                             S.stat_mult_clicks = S.stat_mult_clicks + 1
                             task.wait(S.afk_mult_delay)
                         end
@@ -1907,10 +1837,12 @@ task.spawn(function()
         else
             runBtn.Text = "MULAI"; runBtn.BackgroundColor3 = C.green
         end
-        footStatus.Text = string.format("ok %d - z %d - cFail %d", S.stat_picks or 0, S.stat_zone_advances or 0, S.stat_collect_fails or 0)
+        footStatus.Text = string.format("ok%d z%d fail%d m:%s",
+            S.stat_picks or 0, S.stat_zone_advances or 0, S.stat_collect_fails or 0,
+            tostring(S.dbg_mut or "-"))
         task.wait(0.5)
     end
 end)
 
 set_open(false)
-print("[SYS] siap v18")
+print("[SYS] siap v19")
