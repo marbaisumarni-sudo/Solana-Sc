@@ -1,4 +1,4 @@
--- SYS v20 · v19 + altitude flight + mobile-safe input + robust collect + best-zone + steal player fruit
+-- SYS v21 · strict tree classifier + map-derived zone registry + chop rotation
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
@@ -129,7 +129,7 @@ local body = new("Frame", {
 local scroll = new("ScrollingFrame", {
     Size = UDim2.new(1, 0, 0, 300),
     BackgroundColor3 = C.cream2, BorderSizePixel = 0,
-    ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 600), ZIndex = 902,
+    ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 700), ZIndex = 902,
 }, body)
 new("UICorner", {CornerRadius = UDim.new(0, 10)}, scroll)
 new("UIStroke", {Color = C.brown, Thickness = 2}, scroll)
@@ -229,6 +229,7 @@ local function boot()
         dbg_cache = 0, dbg_fruits = 0, dbg_str = 0, dbg_blk = 0,
         dbg_phase = "idle", dbg_tgt = "-", dbg_last = "-", dbg_zone = "-",
         dbg_tgt_pos = nil, dbg_mut = "-", dbg_steal = "-",
+        dbg_rejected = 0, dbg_zone_count = 0,
     }
 
     local ZONES = {
@@ -279,8 +280,7 @@ local function boot()
         "fruit","buah","apple","apel","banana","pisang","strawberry","stroberi",
         "grape","anggur","mango","mangga","pineapple","nanas","watermelon","semangka",
         "pepper","lada","cabai","berry","cherry","orange","jeruk","peach","persik","pear",
-        "plum","coconut","kelapa","lemon","melon","kiwi","item","pickup","drop",
-        "loot","collect","reward","hasil","panen",
+        "plum","coconut","kelapa","lemon","melon","kiwi",
     }
     local BAD_KW = {
         "baru","sign","board","billboard","label","text","timer","countdown","spawn",
@@ -288,6 +288,20 @@ local function boot()
         "quest","misi","npc","player","character","pet","egg","telur","gui","hud",
         "button","tombol","toko","pasar","pintu","door","gate","gerbang","lampu",
         "light","sound","suara","music",
+    }
+    -- keywords that mark an instance as map decoration — never harvestable
+    local DECO_KW = {
+        "deco","decor","hias","background","bg","mesh","prop","sign","board",
+        "cliff","rock","stone","grass","bush","flower","lamp","fence","wall",
+        "floor","ground","spawn","portal","gate","statue","bench","chair","table",
+        "crate","barrel","cart","banner","flag","post","pillar","torch","water",
+        "fountain","sky","cloud","mountain","hill","path","road","bridge","roof",
+        "window","pipe","wire","cable","particle","effect","trail","beam","glow",
+    }
+    -- attributes that mark an instance as harvestable
+    local HARVEST_ATTRS = {
+        "Tree","Harvestable","Choppable","FruitType","IsTree","Chop","Harvest",
+        "Fruit","Owner","Ready","Pickable","FruitCount","HasFruit","CanChop",
     }
     local TRAINING_KW = {
         "kekuatan","strength","latihan","training","gym","boost","naik","dls",
@@ -316,6 +330,12 @@ local function boot()
         local lower = name:lower()
         for _, k in ipairs(BAD_KW) do if lower:find(k, 1, true) then return true end end
         return false
+    end
+
+    local function deco_hit(name)
+        local lower = name:lower()
+        for _, k in ipairs(DECO_KW) do if lower:find(k, 1, true) then return k end end
+        return nil
     end
 
     local function has_training_kw(inst)
@@ -446,58 +466,184 @@ local function boot()
         return 0
     end
 
-    local function match_zone_string(s)
-        if typeof(s) ~= "string" or s == "" then return nil end
-        local lower = s:lower()
-        local n = tonumber(lower:match("zona%s*(%d+)")) or tonumber(lower:match("zone%s*(%d+)"))
-        if n and ZONES[n] then return ZONES[n] end
+    -- ============================================================
+    -- ZONE DETECTION — map-driven, not hardcoded
+    -- ============================================================
+    local function fuzzy_zone_from_name(name)
+        if typeof(name) ~= "string" or name == "" then return nil end
+        local lower = name:lower()
         for _, z in ipairs(ZONES) do
-            if lower:find(z:lower(), 1, true) then return z end
+            local zl = z:lower()
+            if lower == zl or lower:find(zl, 1, true) then return z end
         end
-        local tok = lower:match("^([%a]+)")
-        if tok and ZONE_BY_FRUIT[tok] then return ZONE_BY_FRUIT[tok] end
-        for _, z in ipairs(ZONES) do
-            local ztok = z:lower():match("^(%a+)")
-            if ztok and lower == ztok then return z end
+        for fruit, zone in pairs(ZONE_BY_FRUIT) do
+            if lower == fruit or lower:find(fruit, 1, true) then return zone end
         end
         return nil
     end
 
-    local zone_memo = {}
-    local dynamic_zones = {}
-
-    local function resolve_zone(inst)
-        local z = zone_memo[inst]
-        if z ~= nil then return z end
-        local candidates = { inst.Name }
-        for _, k in ipairs({"Zone","Area","Biome","Zona"}) do
+    local function detect_zone(inst)
+        -- 1. attribute on tree or its immediate children
+        for _, k in ipairs({"Zone","Area","Biome","Zona","Region"}) do
             local v = inst:GetAttribute(k)
-            if typeof(v) == "string" then candidates[#candidates + 1] = v end
+            if typeof(v) == "string" and v ~= "" then
+                return { zone = v, source = "attr:" .. k }
+            end
         end
+        -- 2. billboard/surface gui text
+        local ok, descs = pcall(function() return inst:GetDescendants() end)
+        if ok then
+            for _, d in ipairs(descs) do
+                if d:IsA("BillboardGui") or d:IsA("SurfaceGui") then
+                    for _, c in ipairs(d:GetDescendants()) do
+                        if c:IsA("TextLabel") then
+                            local m = fuzzy_zone_from_name(tostring(c.Text or ""))
+                            if m then return { zone = m, source = "billboard" } end
+                        end
+                    end
+                end
+            end
+        end
+        -- 3. walk ancestors — closest zone-named folder wins
         local p = inst.Parent
         local depth = 0
+        local first_folder, first_folder_name = nil, nil
         while p and p ~= workspace and depth < 8 do
-            candidates[#candidates + 1] = p.Name
+            if p:IsA("Folder") or p:IsA("Model") then
+                if not first_folder then
+                    first_folder = p
+                    first_folder_name = p.Name
+                end
+                local z = fuzzy_zone_from_name(p.Name)
+                if z then
+                    return { zone = z, folder = p, source = "ancestor:" .. p.Name }
+                end
+            end
             p = p.Parent
             depth = depth + 1
         end
-        for _, c in ipairs(candidates) do
-            local m = match_zone_string(c)
-            if m then
-                zone_memo[inst] = m
-                if not ZONE_UNLOCK[m] then dynamic_zones[m] = true end
-                return m
+        -- 4. fallback: use immediate folder name as zone key
+        --    (lets the map structure drive the zone list, not our keyword table)
+        if first_folder_name then
+            return { zone = first_folder_name, folder = first_folder, source = "folder_fallback" }
+        end
+        -- 5. last resort: spatial bucket
+        local part = grab_part(inst)
+        if part then
+            local pos = part.Position
+            local bx = math.floor(pos.X / 100)
+            local bz = math.floor(pos.Z / 100)
+            return { zone = string.format("Area_%d_%d", bx, bz), source = "spatial" }
+        end
+        return nil
+    end
+
+    local zone_registry = {}   -- zone_name -> { folder = Instance, count = n }
+
+    -- ============================================================
+    -- STRICT TREE CLASSIFIER
+    -- ============================================================
+    local function classify_tree(inst)
+        -- returns { harvestable = bool, score = int, signals = {}, reject = str|nil }
+        if not (inst:IsA("Model") or inst:IsA("BasePart")) then
+            return { harvestable = false, reject = "not_model_or_part" }
+        end
+        if has_bad_kw(inst.Name) then
+            return { harvestable = false, reject = "bad_kw" }
+        end
+        if has_training_kw(inst) then
+            return { harvestable = false, reject = "training" }
+        end
+        if inst:FindFirstChildOfClass("Humanoid", true) then
+            return { harvestable = false, reject = "humanoid" }
+        end
+        if is_player_inst(inst) then
+            return { harvestable = false, reject = "player" }
+        end
+        if has_timer_billboard(inst) then
+            return { harvestable = false, reject = "timer" }
+        end
+        if max_part_size(inst) > 400 then
+            return { harvestable = false, reject = "too_big" }
+        end
+
+        local score = 0
+        local signals = {}
+        local has_prompt = grab_prompt(inst) ~= nil
+        local has_click  = grab_click(inst) ~= nil
+        local has_attr   = nil
+
+        if has_prompt then score = score + 120; signals[#signals + 1] = "prompt" end
+        if has_click  then score = score + 120; signals[#signals + 1] = "click" end
+
+        for _, k in ipairs(HARVEST_ATTRS) do
+            local v = inst:GetAttribute(k)
+            if v ~= nil and v ~= false and v ~= "" then
+                has_attr = k
+                score = score + 100
+                signals[#signals + 1] = "attr:" .. k
+                break
             end
         end
-        local lower = inst.Name:lower()
-        for k, zname in pairs(ZONE_BY_FRUIT) do
-            if lower:find(k, 1, true) then
-                zone_memo[inst] = zname
-                return zname
+
+        -- fruit-slot children (a tree usually has children named after its fruit)
+        local fruit_children = 0
+        for _, c in ipairs(inst:GetChildren()) do
+            local nm = c.Name:lower()
+            for _, kw in ipairs(FRUIT_KW) do
+                if nm:find(kw, 1, true)
+                   and not nm:find("tree", 1, true) and not nm:find("pohon", 1, true) then
+                    fruit_children = fruit_children + 1
+                    break
+                end
             end
         end
-        zone_memo[inst] = false
-        return false
+        if fruit_children > 0 then
+            score = score + 60
+            signals[#signals + 1] = "fruit_slots:" .. fruit_children
+        end
+
+        -- billboard/surface gui (many games show tree name/zone/mutation)
+        local has_bb = false
+        local okd, descs = pcall(function() return inst:GetDescendants() end)
+        if okd then
+            for _, d in ipairs(descs) do
+                if d:IsA("BillboardGui") or d:IsA("SurfaceGui") then has_bb = true; break end
+            end
+        end
+        if has_bb then score = score + 30; signals[#signals + 1] = "billboard" end
+
+        -- name keyword
+        local nm = inst.Name:lower()
+        local name_hit = false
+        for _, k in ipairs({"tree", "pohon"}) do
+            if nm:find(k, 1, true) then name_hit = true; break end
+        end
+        if not name_hit then
+            for _, k in ipairs(TREE_KW) do
+                if nm:find(k, 1, true) then name_hit = true; break end
+            end
+        end
+        if name_hit then score = score + 20; signals[#signals + 1] = "name" end
+
+        -- decoration penalty — heavy
+        local deco = deco_hit(inst.Name)
+        if deco then
+            score = score - 500
+            signals[#signals + 1] = "DECO:" .. deco
+            return { harvestable = false, score = score, signals = signals,
+                     reject = "deco:" .. deco }
+        end
+
+        -- hard gate: without interaction signal, treat as decoration
+        -- (this is the decoration-rejection the old code was missing)
+        local has_real_signal = has_prompt or has_click or has_attr ~= nil
+        if not has_real_signal and fruit_children == 0 then
+            return { harvestable = false, score = score, signals = signals,
+                     reject = "no_interaction_signal" }
+        end
+
+        return { harvestable = score > 0, score = score, signals = signals }
     end
 
     local function mutations_of(model)
@@ -514,12 +660,10 @@ local function boot()
             elseif c:IsA("Model") or c:IsA("Folder") then
                 hp[#hp + 1] = c.Name
             elseif c:IsA("BillboardGui") or c:IsA("SurfaceGui") then
-                local ok, descs = pcall(function() return c:GetDescendants() end)
+                local ok, ds = pcall(function() return c:GetDescendants() end)
                 if ok then
-                    for _, d in ipairs(descs) do
-                        if d:IsA("TextLabel") then
-                            hp[#hp + 1] = tostring(d.Text or "")
-                        end
+                    for _, d in ipairs(ds) do
+                        if d:IsA("TextLabel") then hp[#hp + 1] = tostring(d.Text or "") end
                     end
                 end
             end
@@ -553,9 +697,7 @@ local function boot()
         while p and p ~= workspace and depth < 4 do
             if p:IsA("Model") then
                 local nm = p.Name:lower()
-                if nm:find("tree", 1, true) or nm:find("pohon", 1, true) or has_any(p.Name, TREE_KW) then
-                    return true
-                end
+                if nm:find("tree", 1, true) or nm:find("pohon", 1, true) then return true end
             end
             p = p.Parent
             depth = depth + 1
@@ -566,6 +708,7 @@ local function boot()
     local function is_fruit(inst)
         if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
         if has_bad_kw(inst.Name) then return false end
+        if deco_hit(inst.Name) then return false end
         if has_training_kw(inst) then return false end
         if inst:FindFirstChildOfClass("Humanoid", true) then return false end
         if is_player_inst(inst) then return false end
@@ -587,44 +730,21 @@ local function boot()
         return false
     end
 
-    local function is_tree_core(inst)
-        if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
-        if has_bad_kw(inst.Name) then return false end
-        if has_training_kw(inst) then return false end
-        if inst:FindFirstChildOfClass("Humanoid", true) then return false end
-        if is_player_inst(inst) then return false end
-        if has_timer_billboard(inst) then return false end
-        if max_part_size(inst) > 400 then return false end
-        local nm = inst.Name:lower()
-        if (nm:find("tree", 1, true) or nm:find("pohon", 1, true)) and grab_part(inst) then return true end
-        if (grab_prompt(inst) or grab_click(inst)) and max_part_size(inst) > 4 then return true end
-        if has_any(inst.Name, TREE_KW) and max_part_size(inst) > 6 then return true end
-        return false
-    end
-
-    local function is_tree(inst)
-        if not is_tree_core(inst) then return false end
-        if inst:IsA("Model") then
-            local count = 0
-            for _, c in ipairs(inst:GetChildren()) do
-                if (c:IsA("Model") or c:IsA("BasePart")) and is_tree_core(c) then
-                    count = count + 1
-                    if count >= 2 then return false end
-                end
-            end
-        end
-        return true
-    end
-
+    -- caches
     local tree_cache, fruit_cache = {}, {}
     local cache_dirty = true
     local last_rebuild = 0
+    local rejected_count = 0
 
     local function rebuild_cache()
         tree_cache, fruit_cache = {}, {}
+        zone_registry = {}
+        rejected_count = 0
+
         local function scan(inst)
             if not (inst:IsA("Model") or inst:IsA("BasePart") or inst:IsA("Folder")) then return end
             if is_player_inst(inst) then return end
+
             if inst:IsA("Model") or inst:IsA("BasePart") then
                 local part = grab_part(inst)
                 if part then
@@ -634,25 +754,51 @@ local function boot()
                             prompt = grab_prompt(inst), click = grab_click(inst), is_fruit = true,
                         }
                         return
-                    elseif is_tree(inst) then
-                        local zn = resolve_zone(inst)
-                        if zn then
-                            tree_cache[#tree_cache + 1] = {
-                                model = inst, zone = zn, part = part, parts = grab_parts(inst),
-                                prompt = grab_prompt(inst), click = grab_click(inst),
-                                is_tree = true, muts = mutations_of(inst),
-                                mut_str = mutation_summary(inst),
-                            }
+                    end
+                    local cls = classify_tree(inst)
+                    if cls.harvestable then
+                        local zd = detect_zone(inst)
+                        if zd then
+                            -- dedupe: nested tree models — if a parent is already a tree, skip child
+                            local is_nested = false
+                            for _, t in ipairs(tree_cache) do
+                                if inst:IsDescendantOf(t.model) or t.model:IsDescendantOf(inst) then
+                                    is_nested = true; break
+                                end
+                            end
+                            if not is_nested then
+                                local entry = {
+                                    model = inst, zone = zd.zone, zone_source = zd.source,
+                                    part = part, parts = grab_parts(inst),
+                                    prompt = grab_prompt(inst), click = grab_click(inst),
+                                    is_tree = true,
+                                    muts = mutations_of(inst),
+                                    mut_str = mutation_summary(inst),
+                                    score = cls.score,
+                                    signals = cls.signals,
+                                }
+                                tree_cache[#tree_cache + 1] = entry
+                                if not zone_registry[zd.zone] then
+                                    zone_registry[zd.zone] = { folder = zd.folder, count = 0 }
+                                end
+                                zone_registry[zd.zone].count = zone_registry[zd.zone].count + 1
+                                return
+                            end
                         end
-                        return
+                    else
+                        rejected_count = rejected_count + 1
                     end
                 end
             end
             for _, c in ipairs(inst:GetChildren()) do scan(c) end
         end
         for _, a in ipairs(workspace:GetChildren()) do scan(a) end
+
         cache_dirty = false
         last_rebuild = os.clock()
+        S.dbg_zone_count = 0
+        for _ in pairs(zone_registry) do S.dbg_zone_count = S.dbg_zone_count + 1 end
+        S.dbg_rejected = rejected_count
     end
 
     workspace.DescendantAdded:Connect(function(d)
@@ -741,15 +887,13 @@ local function boot()
         for _, t in ipairs(bp:GetChildren()) do
             if t:IsA("Tool") then
                 local nm = t.Name:lower()
-                local matched = false
                 for _, k in ipairs(AXE_KW) do
-                    if nm:find(k, 1, true) then matched = true; break end
-                end
-                if matched then
-                    local hum = get_hum()
-                    if hum then pcall(function() hum:EquipTool(t) end) end
-                    if t.Parent ~= char then pcall(function() t.Parent = char end) end
-                    return t
+                    if nm:find(k, 1, true) then
+                        local hum = get_hum()
+                        if hum then pcall(function() hum:EquipTool(t) end) end
+                        if t.Parent ~= char then pcall(function() t.Parent = char end) end
+                        return t
+                    end
                 end
                 if not fallback then fallback = t end
             end
@@ -763,7 +907,6 @@ local function boot()
         return nil
     end
 
-    -- mobile-safe button tap: firesignal / getconnections first, VIM only on desktop
     local function tap_button(btn)
         if not (btn and btn.Parent) then return false end
         if firesignal_fn then pcall(firesignal_fn, btn.MouseButton1Click); return true end
@@ -898,7 +1041,6 @@ local function boot()
         return (hrp.Position - cf.Position).Magnitude < 8
     end
 
-    -- fly with altitude: ascend -> horizontal at altitude -> descend
     local function cframe_fly(target_pos, alive, arrive, altitude)
         arrive = arrive or 3
         altitude = altitude or S.fly_height
@@ -925,16 +1067,13 @@ local function boot()
         end
         local start_y = hrp.Position.Y
         local above_y = math.max(start_y, target_pos.Y + altitude)
-        -- phase 1: climb vertically
         if start_y < above_y - 2 then
             step_toward(Vector3.new(hrp.Position.X, above_y, hrp.Position.Z), 2, false)
         end
-        -- phase 2: horizontal to target xz at altitude
         local h2 = get_hrp()
         if h2 then
             step_toward(Vector3.new(target_pos.X, h2.Position.Y, target_pos.Z), 3, true)
         end
-        -- phase 3: descend
         step_toward(target_pos, arrive, false)
         local h3 = get_hrp()
         if h3 then h3.Anchored = false end
@@ -992,13 +1131,11 @@ local function boot()
     local function try_pickup(entry)
         if fruit_gone(entry) then return true end
         local char = get_char(); if not char then return false end
-        -- 1. firetouch with all character parts (works on mobile too)
         if entry.parts then
             fire_touch_pair(grab_parts(char), entry.parts)
             task.wait(0.15)
             if fruit_gone(entry) then return true end
         end
-        -- 2. click detector via firesignal / getconnections
         if entry.click and entry.click.Parent then
             if firesignal_fn then
                 local ok = pcall(firesignal_fn, entry.click.MouseClick)
@@ -1017,13 +1154,12 @@ local function boot()
                     if fruit_gone(entry) then return true end
                 end
             end
-            local okf, cd = pcall(function() entry.click:FireClickDetector() end)
+            local okf = pcall(function() entry.click:FireClickDetector() end)
             if okf then
                 task.wait(0.15)
                 if fruit_gone(entry) then return true end
             end
         end
-        -- 3. proximity prompt hold
         if entry.prompt and entry.prompt.Parent then
             local ok = pcall(function()
                 entry.prompt:InputHoldBegin()
@@ -1035,7 +1171,6 @@ local function boot()
                 if fruit_gone(entry) then return true end
             end
         end
-        -- 4. desktop-only world click
         if not IS_MOBILE then
             face_pos(entry.part.Position)
             if vim_click_world(entry.part.Position) then
@@ -1043,7 +1178,6 @@ local function boot()
                 if fruit_gone(entry) then return true end
             end
         end
-        -- 5. walk into fruit — natural Touched
         local hum = get_hum()
         if hum then
             local p = entry.part.Position
@@ -1083,7 +1217,10 @@ local function boot()
         if not ZONE_UNLOCK[t.zone] then return true end
         return s >= (ZONE_UNLOCK[t.zone] or 0)
     end
-    local function passes_zone(t) return S.zones[t.zone] ~= false end
+    local function passes_zone(t)
+        if S.zones[t.zone] == false then return false end
+        return true
+    end
     local function passes_mut(t)
         local any, ok = false, false
         for m in pairs(t.muts) do
@@ -1096,6 +1233,7 @@ local function boot()
 
     local failed_trees, FAILED_CD = {}, 15
     local failed_fruits, FAILED_FRUIT_CD = {}, 20
+    local recently_chopped, CHOP_COOLDOWN = {}, 30   -- rotation cooldown
     local fruit_attempts = {}
     local zone_locked = nil
     local last_chop_pos = nil
@@ -1109,6 +1247,9 @@ local function boot()
         if is_player_inst(t.model) then return false end
         local f = failed_trees[t.model]
         if f and (now - f) < FAILED_CD then return false end
+        -- rotation: skip trees we chopped recently so we cycle through all zone trees
+        local rc = recently_chopped[t.model]
+        if rc and (now - rc) < CHOP_COOLDOWN then return false end
         if not passes_strength(t, str) then return false end
         if not passes_zone(t) then return false end
         if not passes_mut(t) then return false end
@@ -1261,11 +1402,9 @@ local function boot()
         local tool = equip_tool()
         face_pos(ground_point(ctx.model))
         if tool then pcall(function() tool:Activate() end) end
-        -- touch tool parts against tree parts
         if tool then
             fire_touch_pair(grab_parts(tool), ctx.parts or {ctx.part})
         end
-        -- touch character against tree
         fire_touch_pair(grab_parts(char), ctx.parts or {ctx.part})
         if not IS_MOBILE then
             vim_click_world(ground_point(ctx.model))
@@ -1376,11 +1515,11 @@ local function boot()
                     S.stat_fail_chops = S.stat_fail_chops + 1
                     S.dbg_last = "no drop"
                     failed_trees[ctx.model] = os.clock()
+                    recently_chopped[ctx.model] = os.clock()
                     swing_state_known = false
                     chop_ctx = nil
                     phase = "idle"
                 else
-                    -- periodic swing while waiting for drop
                     if os.clock() - chop_last_strike > 0.35 then
                         chop_strike(ctx)
                         chop_last_strike = os.clock()
@@ -1417,13 +1556,14 @@ local function boot()
                 if ok1 or not ref.Parent then
                     S.stat_picks = S.stat_picks + 1
                     S.dbg_last = "picked:multi"
+                    recently_chopped[target.model] = os.clock()
                 else
                     if touch_fallback(target, alive) then
                         S.stat_picks = S.stat_picks + 1
                         S.stat_touch_fallback = S.stat_touch_fallback + 1
                         S.dbg_last = "picked:fallback"
+                        recently_chopped[target.model] = os.clock()
                     else
-                        -- don't kill the tree, just short-cooldown the fruit
                         fruit_attempts[target.model] = (fruit_attempts[target.model] or 0) + 1
                         if fruit_attempts[target.model] >= 3 then
                             failed_fruits[target.model] = os.clock()
@@ -1432,6 +1572,9 @@ local function boot()
                         S.stat_collect_fails = S.stat_collect_fails + 1
                         S.dbg_last = "collect-fail:" .. tostring(ref.Name)
                         swing_state_known = false
+                        -- mark the parent tree so we don't re-select it immediately
+                        local host = target.model
+                        if host then recently_chopped[host] = os.clock() end
                     end
                 end
                 target = nil
@@ -1457,19 +1600,15 @@ local function boot()
     local function find_carried(plr)
         local ch = plr.Character
         if not ch then return nil end
-        -- 1. attributes
         for _, k in ipairs(CARRY_ATTRS) do
             local v = ch:GetAttribute(k)
             if typeof(v) == "string" and v ~= "" then return v end
-            local v2 = ch:GetAttribute(k)
-            if v2 == true then
-                -- bool true means carrying something, name unknown
+            if v == true then
                 local c = ch:FindFirstChild(k)
                 if c then return c.Name end
                 return "(carrying)"
             end
         end
-        -- 2. child objects (model/part/stringvalue) whose name hits fruit keywords
         local ok, descs = pcall(function() return ch:GetDescendants() end)
         if ok then
             for _, d in ipairs(descs) do
@@ -1477,7 +1616,6 @@ local function boot()
                     local nm = d.Name:lower()
                     for _, kw in ipairs(FRUIT_KW) do
                         if nm:find(kw, 1, true) then
-                            -- skip the tool, we only want carried fruit
                             local is_tool = false
                             local p = d
                             while p and p ~= ch do
@@ -1490,11 +1628,8 @@ local function boot()
                 end
             end
         end
-        -- 3. non-axe tool in hand = they're holding something
         local tool = ch:FindFirstChildOfClass("Tool")
-        if tool and not has_any(tool.Name, AXE_KW) then
-            return tool.Name
-        end
+        if tool and not has_any(tool.Name, AXE_KW) then return tool.Name end
         return nil
     end
 
@@ -1509,38 +1644,26 @@ local function boot()
                 if p ~= LP and p.Name == S.steal_target then target_plr = p; break end
             end
             if not target_plr or not target_plr.Character then
-                S.dbg_steal = "target gone"
-                break
+                S.dbg_steal = "target gone"; break
             end
             local held = find_carried(target_plr)
-            if not held then
-                S.dbg_steal = "no fruit"
-                break
-            end
+            if not held then S.dbg_steal = "no fruit"; break end
             S.dbg_steal = "stealing:" .. tostring(held)
             local ch = target_plr.Character
             local phrp = ch and ch:FindFirstChild("HumanoidRootPart")
-            if not phrp then
-                S.dbg_steal = "no char"
-                task.wait(0.4) continue
-            end
+            if not phrp then S.dbg_steal = "no char"; task.wait(0.4); continue end
             S.stat_steal_attempts = S.stat_steal_attempts + 1
             local pos = phrp.Position
             local dest = safe_dest(pos + Vector3.new(2.5, 0, 0))
-            if not teleport_to(dest, alive) then
-                -- fallback: walk
-                walk_to(dest, alive, 2.5)
-            end
+            if not teleport_to(dest, alive) then walk_to(dest, alive, 2.5) end
             local tool = equip_tool()
             face_pos(pos)
             if tool then pcall(function() tool:Activate() end) end
-            -- touch tool and character against target
             if tool then fire_touch_pair(grab_parts(tool), {phrp}) end
             local cchar = get_char()
             if cchar then fire_touch_pair(grab_parts(cchar), {phrp}) end
             if not IS_MOBILE then vim_click_world(pos) end
             task.wait(0.35)
-            -- look for dropped fruit near target
             local f = find_fruit_near(pos, 25)
             if f then
                 move_player(f.part.Position, alive, 2.0, 10)
@@ -1557,17 +1680,11 @@ local function boot()
                     end
                 end
             end
-            -- back to steal base or home base
             local base = S.steal_base_cf or S.base_cf
-            if base then
-                teleport_to(base.Position, alive)
-            end
+            if base then teleport_to(base.Position, alive) end
             task.wait(S.tick_delay)
             local still = find_carried(target_plr)
-            if not still then
-                S.dbg_steal = "done"
-                break
-            end
+            if not still then S.dbg_steal = "done"; break end
         end
         S.steal_active = false
         S.dbg_steal = "idle"
@@ -1703,14 +1820,27 @@ local function boot()
     function Core.set_afk_mult(v) S.afk_mult = v and true or false end
     function Core.set_afk_mult_delay(v) S.afk_mult_delay = v end
 
+    -- zones_list now reads the map registry first, then the known list
     function Core.zones_list()
         local list, seen = {}, {}
-        for _, z in ipairs(ZONES) do list[#list + 1] = z; seen[z] = true end
-        local dyn = {}
-        for z in pairs(dynamic_zones) do if not seen[z] then dyn[#dyn + 1] = z end end
-        table.sort(dyn)
-        for _, z in ipairs(dyn) do list[#list + 1] = z end
+        for z, _ in pairs(zone_registry) do
+            if not seen[z] then list[#list + 1] = z; seen[z] = true end
+        end
+        table.sort(list)
+        for _, z in ipairs(ZONES) do
+            if not seen[z] then list[#list + 1] = z; seen[z] = true end
+        end
         return list
+    end
+    function Core.zone_tree_count(z)
+        local r = zone_registry[z]
+        return r and r.count or 0
+    end
+    function Core.zone_source(z)
+        for _, t in ipairs(tree_cache) do
+            if t.zone == z then return t.zone_source end
+        end
+        return "-"
     end
     function Core.mutations_list() return MUTATIONS end
     function Core.stop_all()
@@ -1718,7 +1848,6 @@ local function boot()
         Core.stop_steal()
         if S.afk then Core.toggle_afk() end
     end
-
     function Core.best_zone()
         rebuild_cache()
         local str = get_strength()
@@ -1726,9 +1855,7 @@ local function boot()
         if z then Core.set_active_zone(z) end
         return z
     end
-
     function Core.get_player_fruits() return get_player_fruits() end
-
     function Core.start_steal(username)
         if not username or username == "" then return end
         if S.pick then Core.stop_pick() end
@@ -1764,6 +1891,8 @@ if not Core.state then
     }
 end
 if not Core.zones_list then Core.zones_list = function() return {"Apple Orchard","Banana Beach"} end end
+if not Core.zone_tree_count then Core.zone_tree_count = function() return 0 end end
+if not Core.zone_source then Core.zone_source = function() return "-" end end
 if not Core.mutations_list then Core.mutations_list = function() return {"Shiny","Gold"} end end
 if not Core.best_zone then Core.best_zone = function() return nil end end
 if not Core.get_player_fruits then Core.get_player_fruits = function() return {} end end
@@ -1968,6 +2097,40 @@ local function build_rows()
         end
     end
 
+    local function open_zone_picker()
+        local zones = Core.zones_list()
+        local items = { "Auto (terdekat)" }
+        local labels = { "Auto (terdekat)" }
+        for _, z in ipairs(zones) do
+            local cnt = Core.zone_tree_count(z)
+            local src = Core.zone_source(z)
+            items[#items + 1] = z
+            labels[#labels + 1] = string.format("%s  (%d pohon · %s)", z, cnt, src)
+        end
+        local sc, close = make_popup("Pilih zona — daftar dari map")
+        sc.CanvasSize = UDim2.new(0, 0, 0, #items * 28 + 8)
+        local cur = Core.state.active_zone == "auto" and "Auto (terdekat)" or Core.state.active_zone
+        for i, item in ipairs(items) do
+            local label = labels[i]
+            local on = (item == cur)
+            local row = chunky_button(sc, {
+                Size = UDim2.new(1, -8, 0, 24), Position = UDim2.new(0, 4, 0, 4 + (i - 1) * 28),
+                BackgroundColor3 = on and C.orange or C.cream3,
+                Text = (on and "> " or "  ") .. label,
+                TextColor3 = C.white,
+                Font = Enum.Font.GothamBold, TextSize = 10,
+                TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 2003,
+            })
+            new("UICorner", {CornerRadius = UDim.new(0, 6)}, row)
+            new("UIStroke", {Color = C.brown, Thickness = 2}, row)
+            row.MouseButton1Click:Connect(function()
+                if item == "Auto (terdekat)" then Core.set_active_zone("auto")
+                else Core.set_active_zone(item) end
+                close()
+            end)
+        end
+    end
+
     local function open_steal_popup()
         local list = Core.get_player_fruits()
         local sc, close = make_popup("Curi buah pemain")
@@ -2044,15 +2207,24 @@ local function build_rows()
             return "ZONA - " .. ((z == "auto") and "AUTO" or string.upper(tostring(z)))
         end,
         function(btn)
-            local items = {"Auto (terdekat)"}
-            for _, z in ipairs(Core.zones_list()) do items[#items + 1] = z end
-            local cur = (Core.state.active_zone == "auto") and "Auto (terdekat)" or Core.state.active_zone
-            open_select_popup("Pilih zona", items, function() return cur end, function(item)
-                local val = (item == "Auto (terdekat)") and "auto" or item
-                Core.set_active_zone(val)
-                btn.Text = "ZONA - " .. ((val == "auto") and "AUTO" or string.upper(val))
-            end)
+            open_zone_picker()
+            task.wait(0.1)
+            local z = Core.state.active_zone
+            btn.Text = "ZONA - " .. ((z == "auto") and "AUTO" or string.upper(tostring(z)))
         end)
+    y = row_button(scroll, y, function()
+        local n = 0
+        for _, z in ipairs(Core.zones_list()) do
+            n = n + Core.zone_tree_count(z)
+        end
+        return string.format("POHON TERDETEKSI - %d", n)
+    end, function(btn)
+        -- trigger a rebuild and refresh the count
+        local z = Core.best_zone()
+        local n = 0
+        for _, zz in ipairs(Core.zones_list()) do n = n + Core.zone_tree_count(zz) end
+        btn.Text = string.format("POHON TERDETEKSI - %d", n)
+    end)
     y = row_button(scroll, y, function() return "ZONA TERBAIK (kekuatan)" end, function(btn)
         local z = Core.best_zone()
         if z then btn.Text = "TERBAIK - " .. string.upper(z)
@@ -2175,12 +2347,13 @@ task.spawn(function()
         else
             runBtn.Text = "MULAI"; runBtn.BackgroundColor3 = C.green
         end
-        footStatus.Text = string.format("ok%d z%d fail%d curi%d m:%s",
+        footStatus.Text = string.format("ok%d z%d fail%d curi%d t:%d x:%d m:%s",
             S.stat_picks or 0, S.stat_zone_advances or 0, S.stat_collect_fails or 0,
-            S.stat_steals or 0, tostring(S.dbg_mut or "-"))
+            S.stat_steals or 0, S.dbg_zone_count or 0, S.dbg_rejected or 0,
+            tostring(S.dbg_mut or "-"))
         task.wait(0.5)
     end
 end)
 
 set_open(false)
-print("[SYS] siap v20 — mobile=" .. tostring(IS_MOBILE))
+print("[SYS] siap v21 — mobile=" .. tostring(IS_MOBILE))
