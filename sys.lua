@@ -1,4 +1,4 @@
--- SYS v16 · zona ketat · teleport presisi · tolak pohon kekuatan
+-- SYS v17 · auto-swing ON sekali · pickup 4 lapis terverifikasi
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
@@ -210,7 +210,7 @@ local function boot()
         mode = "teleport", speed = 120, tick_delay = 0.5,
         filter_strength = false, pick_mode = "chop_collect",
         ground_priority = false, return_base = true,
-        wait_drop_timeout = 4.5, active_zone = "auto",
+        wait_drop_timeout = 6.0, active_zone = "auto",
         afk_interval = 6, afk_max_players = 4,
         afk_mult = true, afk_mult_delay = 0.9,
         plain_ok = true, zones = {}, mutations = {},
@@ -224,7 +224,7 @@ local function boot()
         stat_zone_advances = 0, stat_collect_fails = 0,
         dbg_cache = 0, dbg_fruits = 0, dbg_str = 0, dbg_blk = 0,
         dbg_phase = "idle", dbg_tgt = "-", dbg_last = "-", dbg_zone = "-",
-        dbg_tgt_pos = nil,
+        dbg_tgt_pos = nil, dbg_pick = "-",
     }
 
     local ZONES = {
@@ -285,7 +285,6 @@ local function boot()
         "button","tombol","toko","pasar","pintu","door","gate","gerbang","lampu",
         "light","sound","suara","music",
     }
-    -- Pohon latihan kekuatan / gym / boost / DLS
     local TRAINING_KW = {
         "kekuatan","strength","latihan","training","gym","boost","naik","dls",
         "upgrade","power","workout","exercise","treadmill","dumbel","dumbbell",
@@ -397,7 +396,7 @@ local function boot()
         return m
     end
 
-    -- Cari part batang (trunk) dari model pohon
+    -- Cari part batang
     local function find_trunk(model)
         local best = nil
         local parts = grab_parts(model)
@@ -417,7 +416,6 @@ local function boot()
         if pr and pr.Parent and pr.Parent:IsA("BasePart") then return pr.Parent end
         if cl and cl.Parent and cl.Parent:IsA("BasePart") then return cl.Parent end
 
-        -- fallback: part paling tinggi & proporsional (tinggi > lebar, bukan daun/kanopi)
         local bestscore = -math.huge
         for _, p in ipairs(parts) do
             if p.Transparency < 0.95 and p.Size.Magnitude < 200 then
@@ -458,14 +456,11 @@ local function boot()
     local function match_zone_string(s)
         if typeof(s) ~= "string" or s == "" then return nil end
         local lower = s:lower()
-        -- Zona N / Zone N paling dipercaya
         local n = tonumber(lower:match("zona%s*(%d+)")) or tonumber(lower:match("zone%s*(%d+)"))
         if n and ZONES[n] then return ZONES[n] end
-        -- Nama zona lengkap
         for _, z in ipairs(ZONES) do
             if lower:find(z:lower(), 1, true) then return z end
         end
-        -- Kata kunci buah (banana → Banana Beach), hanya kalau cocok penuh kata
         local tok = lower:match("^([%a]+)")
         if tok and ZONE_BY_FRUIT[tok] then return ZONE_BY_FRUIT[tok] end
         for _, z in ipairs(ZONES) do
@@ -501,7 +496,6 @@ local function boot()
                 return m
             end
         end
-        -- fallback: nama buah → zona
         local lower = inst.Name:lower()
         for k, zname in pairs(ZONE_BY_FRUIT) do
             if lower:find(k, 1, true) then
@@ -567,6 +561,7 @@ local function boot()
         return false
     end
 
+    -- Pohon HANYA valid kalau punya interaksi (ProximityPrompt/ClickDetector) ATAU nama jelas tree/pohon
     local function is_tree_core(inst)
         if not (inst:IsA("Model") or inst:IsA("BasePart")) then return false end
         if has_bad_kw(inst.Name) then return false end
@@ -577,9 +572,7 @@ local function boot()
         if max_part_size(inst) > 400 then return false end
         local nm = inst.Name:lower()
         if (nm:find("tree", 1, true) or nm:find("pohon", 1, true)) and grab_part(inst) then return true end
-        if has_any(inst.Name, TREE_KW) and max_part_size(inst) > 6 then return true end
-        local sz = max_part_size(inst)
-        if sz > 8 and (grab_prompt(inst) or grab_click(inst)) then return true end
+        if (grab_prompt(inst) or grab_click(inst)) and max_part_size(inst) > 6 then return true end
         return false
     end
 
@@ -617,7 +610,6 @@ local function boot()
                         return
                     elseif is_tree(inst) then
                         local zn = resolve_zone(inst)
-                        -- TOLAK pohon tanpa zona jelas. Jangan fallback ke "Lainnya" atau Apple Orchard.
                         if zn then
                             tree_cache[#tree_cache + 1] = {
                                 model = inst, zone = zn, part = part, parts = grab_parts(inst),
@@ -744,16 +736,14 @@ local function boot()
         return nil
     end
 
-    local function activate_tool(tool)
-        if not tool then return end
-        pcall(function() tool:Activate() end)
-        if firesignal_fn then pcall(firesignal_fn, tool.Activated) end
-    end
+    -- Klik toggle Ayunan Otomatis — hanya sekali per state (kalau berubah jadi OFF, klik lagi)
+    local swing_state_known = false
+    local swing_last_click = 0
 
-    local function click_auto_swing()
-        local found = false
+    local function find_swing_button()
+        local found_btn = nil
         local function check_container(root)
-            if not root then return end
+            if not root or found_btn then return end
             local ok, descs = pcall(function() return root:GetDescendants() end)
             if not ok then return end
             for _, d in ipairs(descs) do
@@ -772,28 +762,8 @@ local function boot()
                             if p and p:IsA("GuiButton") then btn = p end
                         end
                         if btn and btn:IsA("GuiButton") then
-                            local okp, ap, asz = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
-                            if okp and ap and asz and asz.X > 4 and asz.Y > 4 then
-                                local x, y = math.floor(ap.X + asz.X * 0.5), math.floor(ap.Y + asz.Y * 0.5)
-                                pcall(function()
-                                    VIM:SendMouseMoveEvent(x, y, game)
-                                    task.wait(0.03)
-                                    VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-                                    task.wait(0.03)
-                                    VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
-                                end)
-                                found = true
-                            end
-                            if firesignal_fn then pcall(firesignal_fn, btn.MouseButton1Click); found = true end
-                            if getconnections_fn then
-                                local okc, conns = pcall(getconnections_fn, btn.MouseButton1Click)
-                                if okc and conns then
-                                    for _, c in ipairs(conns) do
-                                        if c.Function then pcall(c.Function) end
-                                    end
-                                    found = true
-                                end
-                            end
+                            found_btn = btn
+                            return
                         end
                     end
                 end
@@ -801,10 +771,55 @@ local function boot()
         end
         check_container(LP:FindFirstChild("PlayerGui"))
         check_container(workspace)
-        return found
+        return found_btn
     end
 
-    -- Offset hanya kalau ada pemain lain yang benar-benar terlalu mepet (<= 2.5 stud)
+    local function click_button(btn)
+        if not (btn and btn.Parent) then return false end
+        local ok, ap, asz = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
+        if ok and ap and asz and asz.X > 4 and asz.Y > 4 then
+            local x, y = math.floor(ap.X + asz.X * 0.5), math.floor(ap.Y + asz.Y * 0.5)
+            if x > 0 and y > 0 then
+                pcall(function()
+                    VIM:SendMouseMoveEvent(x, y, game)
+                    task.wait(0.03)
+                    VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
+                    task.wait(0.03)
+                    VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
+                end)
+                return true
+            end
+        end
+        if firesignal_fn then
+            local ok_f = pcall(firesignal_fn, btn.MouseButton1Click)
+            if ok_f then return true end
+        end
+        if getconnections_fn then
+            local ok_c, conns = pcall(getconnections_fn, btn.MouseButton1Click)
+            if ok_c and conns then
+                for _, c in ipairs(conns) do
+                    if c.Function then pcall(c.Function) end
+                end
+                return true
+            end
+        end
+        return false
+    end
+
+    local function ensure_swing_on()
+        local btn = find_swing_button()
+        if not btn then return false end
+        -- Kalau belum pernah klik, atau sudah lewat 15 detik sejak klik terakhir dan belum ada yang nyangkut
+        local now = os.clock()
+        if not swing_state_known or (now - swing_last_click) > 15 then
+            click_button(btn)
+            swing_state_known = true
+            swing_last_click = now
+            return true
+        end
+        return false
+    end
+
     local function safe_dest(dest)
         for _, plr in ipairs(Players:GetPlayers()) do
             if plr ~= LP and plr.Character then
@@ -860,8 +875,7 @@ local function boot()
             if (hrp.Position - cf.Position).Magnitude < 6 then return true end
         end
         hrp = get_hrp()
-        if hrp and (hrp.Position - cf.Position).Magnitude < 8 then return true end
-        return false
+        return hrp and (hrp.Position - cf.Position).Magnitude < 8
     end
 
     local function cframe_stepper(speed, dt)
@@ -914,61 +928,84 @@ local function boot()
         return walk_to(target_pos, alive, arrive_dist)
     end
 
-    local function brute_touch(entry)
-        if not (firetouch and entry.parts) then return false end
-        local char = get_char(); if not char then return false end
-        local char_parts = grab_parts(char)
-        if #char_parts == 0 then return false end
-        local any = false
-        for _, cp in ipairs(char_parts) do
-            for _, tp in ipairs(entry.parts) do
-                if tp.Parent then pcall(firetouch, cp, tp, 0); any = true end
-            end
-        end
-        task.wait(0.03)
-        for _, cp in ipairs(char_parts) do
-            for _, tp in ipairs(entry.parts) do
-                if tp.Parent then pcall(firetouch, cp, tp, 1) end
-            end
-        end
-        return any
+    -- Pickup 4 lapis terverifikasi. Balik true kalau buah benar-benar hilang.
+    local function fruit_gone(entry)
+        return not (entry and entry.part and entry.part.Parent)
     end
 
-    local function harvest_obj(entry)
-        local methods = {}
-        local tool = equip_tool()
-        click_auto_swing()
-        if entry.model and entry.model.Parent then
-            face_pos(entry.part.Position)
+    local function try_pickup(entry)
+        if fruit_gone(entry) then return true end
+        local char = get_char(); if not char then return false end
+
+        -- 1) firetouchinterest semua part
+        if firetouch and entry.parts then
+            local char_parts = grab_parts(char)
+            for _, cp in ipairs(char_parts) do
+                for _, tp in ipairs(entry.parts) do
+                    if tp.Parent then pcall(firetouch, cp, tp, 0) end
+                end
+            end
+            task.wait(0.05)
+            for _, cp in ipairs(char_parts) do
+                for _, tp in ipairs(entry.parts) do
+                    if tp.Parent then pcall(firetouch, cp, tp, 1) end
+                end
+            end
+            task.wait(0.15)
+            if fruit_gone(entry) then return true end
         end
+
+        -- 2) Klik layar di posisi buah
+        face_pos(entry.part.Position)
+        if vim_click_world(entry.part.Position) then
+            task.wait(0.2)
+            if fruit_gone(entry) then return true end
+        end
+
+        -- 3) ClickDetector fire + getconnections
+        if entry.click and entry.click.Parent then
+            if firesignal_fn then
+                local ok = pcall(firesignal_fn, entry.click.MouseClick)
+                if ok then
+                    task.wait(0.15)
+                    if fruit_gone(entry) then return true end
+                end
+            end
+            if getconnections_fn then
+                local ok_c, conns = pcall(getconnections_fn, entry.click.MouseClick)
+                if ok_c and conns then
+                    for _, c in ipairs(conns) do
+                        if c.Function then pcall(c.Function) end
+                    end
+                    task.wait(0.15)
+                    if fruit_gone(entry) then return true end
+                end
+            end
+        end
+
+        -- 4) ProximityPrompt hold
         if entry.prompt and entry.prompt.Parent then
             local ok = pcall(function()
                 entry.prompt:InputHoldBegin()
                 task.wait(math.max(entry.prompt.HoldDuration, 0.05) + 0.05)
                 entry.prompt:InputHoldEnd()
             end)
-            if ok then methods[#methods + 1] = "prompt" end
-        end
-        if brute_touch(entry) then methods[#methods + 1] = "touch" end
-        local click_pos = entry.part.Position
-        if entry.is_tree then
-            local trunk = find_trunk(entry.model)
-            if trunk then
-                click_pos = trunk.Position + Vector3.new(0, trunk.Size.Y * 0.4, 0)
-            else
-                click_pos = ground_point(entry.model) + Vector3.new(0, 4, 0)
+            if ok then
+                task.wait(0.15)
+                if fruit_gone(entry) then return true end
             end
         end
-        if vim_click_world(click_pos) then methods[#methods + 1] = "click" end
-        if entry.click and entry.click.Parent and firesignal_fn then
-            local ok = pcall(firesignal_fn, entry.click.MouseClick)
-            if ok then methods[#methods + 1] = "signal" end
+
+        -- 5) MoveTo / berjalan langsung menabrak buah
+        local hum = get_hum()
+        if hum then
+            local p = entry.part.Position
+            pcall(function() hum:MoveTo(p) end)
+            task.wait(0.4)
+            if fruit_gone(entry) then return true end
         end
-        if tool then
-            activate_tool(tool)
-            methods[#methods + 1] = "axe"
-        end
-        return #methods > 0, (#methods > 0) and table.concat(methods, "+") or "none"
+
+        return fruit_gone(entry)
     end
 
     local function touch_fallback(entry, alive)
@@ -978,9 +1015,9 @@ local function boot()
         for _ = 1, 3 do
             if not alive() then return false end
             pcall(function() hum:MoveTo(p) end)
-            if tool then activate_tool(tool) end
+            if tool then pcall(function() tool:Activate() end) end
             vim_click_world(p)
-            task.wait(0.2)
+            task.wait(0.25)
             if not entry.part.Parent then return true end
         end
         pcall(function() hum:MoveTo((get_hrp() or {Position = p}).Position) end)
@@ -1004,8 +1041,8 @@ local function boot()
         return ok
     end
 
-    local failed_trees, FAILED_CD = {}, 15
-    local failed_fruits, FAILED_FRUIT_CD = {}, 10
+    local failed_trees, FAILED_CD = {}, 20
+    local failed_fruits, FAILED_FRUIT_CD = {}, 15
     local zone_locked = nil
     local last_chop_pos = nil
     local last_chop_at = 0
@@ -1077,20 +1114,19 @@ local function boot()
         return best
     end
 
-    -- Hanya ambil buah yang benar-benar dekat pemain (<= 12 stud) atau dekat titik potong terakhir
     local function find_nearby_fruit()
         local hrp = get_hrp(); if not hrp then return nil end
         local now = os.clock()
         local me = hrp.Position
         local best, best_d = nil, math.huge
-        local radius_player = 12
-        local radius_chop = 30
+        local radius_player = 15
+        local radius_chop = 35
         for _, f in ipairs(fruit_cache) do
             if f.part.Parent and not fruit_failed(f.model, now) then
                 local pos = f.part.Position
                 local near_player = (pos - me).Magnitude <= radius_player
                 local near_chop = last_chop_pos and (pos - last_chop_pos).Magnitude <= radius_chop
-                   and (now - last_chop_at) < 12
+                   and (now - last_chop_at) < 15
                 if near_player or near_chop then
                     local d = (pos - me).Magnitude
                     if d < best_d then best_d = d; best = f end
@@ -1151,6 +1187,7 @@ local function boot()
     local function pick_loop(id)
         local function alive() return S.pick and S.run_id == id end
         rebuild_cache()
+        ensure_swing_on()
         local phase = "idle"
         local target, chop_ctx, chop_pos, base_wait = nil, nil, nil, 0
 
@@ -1163,9 +1200,13 @@ local function boot()
             S.dbg_fruits = #fruit_cache
             S.dbg_zone = (S.active_zone == "auto") and (zone_locked or "-") or S.active_zone
 
+            -- Pastikan auto-swing ON sesekali
+            if os.clock() - swing_last_click > 15 then
+                ensure_swing_on()
+            end
+
             if phase == "idle" then
                 if os.clock() < base_wait then task.wait(0.1) continue end
-                click_auto_swing()
                 if S.ground_priority then
                     local f = find_nearby_fruit()
                     if f then
@@ -1217,6 +1258,8 @@ local function boot()
                     local final_dist = hrp2 and (hrp2.Position - dest).Magnitude or 999
                     if final_dist < 7 then
                         task.wait(0.08)
+                        equip_tool()
+                        face_pos(gp)
                         chop_pos = gp
                         chop_ctx = {
                             model = target.model, part = target.part, parts = target.parts,
@@ -1242,13 +1285,14 @@ local function boot()
                 local ctx = chop_ctx
                 if not ctx or not ctx.model or not ctx.model.Parent then
                     chop_ctx = nil; phase = "idle"
-                elseif os.clock() - ctx.started > 7 then
+                elseif os.clock() - ctx.started > 6 then
                     S.stat_fail_chops = S.stat_fail_chops + 1
                     S.dbg_last = "no drop"
                     failed_trees[ctx.model] = os.clock()
                     chop_ctx = nil
                     phase = "idle"
                 else
+                    -- Auto-swing sedang jalan; kita cuma tunggu buah muncul di sekitar
                     if os.clock() - last_rebuild > 0.35 then rebuild_cache() end
                     local f = find_fruit_near(chop_pos, 30)
                     if f then
@@ -1263,14 +1307,7 @@ local function boot()
                             S.stat_diff_hits = S.stat_diff_hits + 1
                             chop_ctx = nil
                         else
-                            local entry_t = {
-                                model = ctx.model, part = ctx.part, parts = ctx.parts,
-                                prompt = ctx.prompt, click = ctx.click, is_tree = true,
-                            }
-                            local ok, method = harvest_obj(entry_t)
-                            S.stat_chops = S.stat_chops + 1
-                            S.dbg_last = ok and ("chop:" .. method) or "chop fail"
-                            task.wait(0.28)
+                            task.wait(0.15)
                         end
                     end
                 end
@@ -1278,32 +1315,38 @@ local function boot()
             elseif phase == "to_fruit" then
                 if not (target and target.part and target.part.Parent) then target, phase = nil, "idle"; continue end
                 local dest = target.part.Position
-                if move_player(dest, alive, 2.5) then phase = "collect"
-                else target, phase = nil, "idle" end
+                if move_player(dest, alive, 2.0) then
+                    phase = "collect"
+                else
+                    -- Tetap coba collect di tempat
+                    phase = "collect"
+                end
 
             elseif phase == "collect" then
                 if not (target and target.part and target.part.Parent) then target, phase = nil, "idle"; continue end
                 local ref = target.part
-                local ok, method = harvest_obj(target)
-                task.wait(0.3)
-                if ref.Parent then
-                    local ok2, method2 = harvest_obj(target)
-                    if ok2 then method = method2 end
-                    task.wait(0.3)
-                end
-                if ref.Parent then
+                local try_log = {}
+                local ok1 = try_pickup(target)
+                if ok1 or not ref.Parent then
+                    S.stat_picks = S.stat_picks + 1
+                    S.dbg_last = "picked:multi"
+                    S.dbg_pick = "multi"
+                else
+                    -- Coba sekali lagi dengan MoveTo berulang
                     if touch_fallback(target, alive) then
-                        S.stat_touch_fallback = S.stat_touch_fallback + 1
                         S.stat_picks = S.stat_picks + 1
+                        S.stat_touch_fallback = S.stat_touch_fallback + 1
                         S.dbg_last = "picked:fallback"
+                        S.dbg_pick = "fallback"
                     else
+                        -- Gagal total; hitung dan blacklist
                         S.stat_collect_fails = S.stat_collect_fails + 1
                         failed_fruits[target.model] = os.clock()
-                        S.dbg_last = "collect-fail"
+                        S.dbg_last = "collect-fail:" .. tostring(ref.Name)
+                        S.dbg_pick = "fail"
+                        -- Coba klik Ayunan Otomatis ulang (mungkin ke-toggle OFF)
+                        swing_state_known = false
                     end
-                else
-                    S.stat_picks = S.stat_picks + 1
-                    S.dbg_last = "picked:" .. tostring(method)
                 end
                 target = nil
                 task.wait(S.tick_delay)
@@ -1362,27 +1405,7 @@ local function boot()
     end
 
     local function click_gui(btn)
-        if not (btn and btn.Parent) then return false end
-        local ok, ap, asz = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
-        if ok and ap and asz and asz.X > 4 and asz.Y > 4 then
-            local x = math.floor(ap.X + asz.X * 0.5)
-            local y = math.floor(ap.Y + asz.Y * 0.5)
-            if x > 0 and y > 0 then
-                pcall(function()
-                    VIM:SendMouseMoveEvent(x, y, game)
-                    task.wait(0.03)
-                    VIM:SendMouseButtonEvent(x, y, 0, true, game, 0)
-                    task.wait(0.03)
-                    VIM:SendMouseButtonEvent(x, y, 0, false, game, 0)
-                end)
-                return true
-            end
-        end
-        if firesignal_fn then
-            local ok_f = pcall(firesignal_fn, btn.MouseButton1Click)
-            if ok_f then return true end
-        end
-        return false
+        return click_button(btn)
     end
 
     local function afk_action()
@@ -1425,6 +1448,7 @@ local function boot()
         zone_locked = nil
         last_chop_pos = nil
         last_chop_at = 0
+        swing_state_known = false
         local hrp = get_hrp()
         if hrp and not S.base_cf then S.base_cf = hrp.CFrame end
         if S.invis_auto then S.invisible = true; apply_invis(true) end
@@ -1849,4 +1873,4 @@ task.spawn(function()
 end)
 
 set_open(false)
-print("[SYS] siap v16")
+print("[SYS] siap v17")
