@@ -1,4 +1,4 @@
--- SYS v19 · v17 base + mutasi baca BillboardGui + teleport jauh + auto-swing sekali
+-- SYS v20 · v19 + altitude flight + mobile-safe input + robust collect + best-zone + steal player fruit
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local UIS        = game:GetService("UserInputService")
@@ -6,6 +6,7 @@ local VIM        = game:GetService("VirtualInputManager")
 
 local LP  = Players.LocalPlayer
 local Cam = workspace.CurrentCamera
+local IS_MOBILE = UIS.TouchEnabled and not UIS.KeyboardEnabled
 
 pcall(function()
     local roots = {}
@@ -128,7 +129,7 @@ local body = new("Frame", {
 local scroll = new("ScrollingFrame", {
     Size = UDim2.new(1, 0, 0, 300),
     BackgroundColor3 = C.cream2, BorderSizePixel = 0,
-    ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 560), ZIndex = 902,
+    ScrollBarThickness = 4, CanvasSize = UDim2.new(0, 0, 0, 600), ZIndex = 902,
 }, body)
 new("UICorner", {CornerRadius = UDim.new(0, 10)}, scroll)
 new("UIStroke", {Color = C.brown, Thickness = 2}, scroll)
@@ -207,14 +208,16 @@ local Core = {}
 local function boot()
     local S = {
         pick = false, afk = false,
-        mode = "teleport", speed = 120, tick_delay = 0.5,
+        mode = "teleport", speed = 120, tick_delay = 0.5, fly_height = 28,
         filter_strength = false, pick_mode = "chop_collect",
         ground_priority = false, return_base = true,
-        wait_drop_timeout = 6.0, active_zone = "auto",
+        wait_drop_timeout = 8.0, active_zone = "auto",
         afk_interval = 6, afk_max_players = 4,
         afk_mult = true, afk_mult_delay = 0.9,
         plain_ok = true, zones = {}, mutations = {},
-        base_cf = nil, run_id = 0, afk_run_id = 0,
+        base_cf = nil, steal_base_cf = nil,
+        run_id = 0, afk_run_id = 0, steal_id = 0,
+        steal_active = false, steal_target = nil,
         invisible = false, invis_auto = false,
         ac_bypass = true, ac_block_remotes = true, ac_disable_scripts = true,
         ac_velocity_clamp = true, ac_kick_guard = true, ac_clamp_max = 30,
@@ -222,9 +225,10 @@ local function boot()
         stat_mult_clicks = 0, stat_picks = 0, stat_chops = 0,
         stat_fail_chops = 0, stat_diff_hits = 0, stat_touch_fallback = 0,
         stat_zone_advances = 0, stat_collect_fails = 0,
+        stat_steal_attempts = 0, stat_steals = 0,
         dbg_cache = 0, dbg_fruits = 0, dbg_str = 0, dbg_blk = 0,
         dbg_phase = "idle", dbg_tgt = "-", dbg_last = "-", dbg_zone = "-",
-        dbg_tgt_pos = nil, dbg_mut = "-",
+        dbg_tgt_pos = nil, dbg_mut = "-", dbg_steal = "-",
     }
 
     local ZONES = {
@@ -292,6 +296,7 @@ local function boot()
     local AXE_KW = {
         "axe","kapak","sabit","golok","pisau","palu","parang","pangkas","cangkul","pickaxe","tebas",
     }
+    local CARRY_ATTRS = {"Carrying","Holding","Carry","HeldFruit","Fruit","Held","Item"}
     local SWING_LABEL = "ayunan otomatis"
 
     local firetouch         = firetouchinterest or (getgenv and getgenv().firetouchinterest)
@@ -758,36 +763,20 @@ local function boot()
         return nil
     end
 
-    local swing_state_known = false
-
-    local function find_swing_button()
-        local found = nil
-        local function scan_gui(root)
-            if not root or found then return end
-            local ok, descs = pcall(function() return root:GetDescendants() end)
-            if not ok then return end
-            for _, d in ipairs(descs) do
-                if d:IsA("TextLabel") then
-                    local txt = ""
-                    pcall(function() txt = tostring(d.Text or "") end)
-                    if txt:lower():find(SWING_LABEL, 1, true) then
-                        local p = d.Parent
-                        while p and not p:IsA("GuiObject") do p = p.Parent end
-                        if p then
-                            found = p
-                            return
-                        end
-                    end
+    -- mobile-safe button tap: firesignal / getconnections first, VIM only on desktop
+    local function tap_button(btn)
+        if not (btn and btn.Parent) then return false end
+        if firesignal_fn then pcall(firesignal_fn, btn.MouseButton1Click); return true end
+        if getconnections_fn then
+            local ok, conns = pcall(getconnections_fn, btn.MouseButton1Click)
+            if ok and conns then
+                for _, c in ipairs(conns) do
+                    if c.Function then pcall(c.Function) end
                 end
+                return true
             end
         end
-        scan_gui(LP:FindFirstChild("PlayerGui"))
-        scan_gui(workspace)
-        return found
-    end
-
-    local function click_gui_object(btn)
-        if not (btn and btn.Parent) then return false end
+        if IS_MOBILE then return false end
         local ok, ap, asz = pcall(function() return btn.AbsolutePosition, btn.AbsoluteSize end)
         if ok and ap and asz and asz.X > 4 and asz.Y > 4 then
             local x, y = math.floor(ap.X + asz.X * 0.5), math.floor(ap.Y + asz.Y * 0.5)
@@ -802,15 +791,40 @@ local function boot()
                 return true
             end
         end
-        if firesignal_fn then pcall(firesignal_fn, btn.MouseButton1Click); return true end
         return false
+    end
+
+    local swing_state_known = false
+    local function find_swing_button()
+        local found = nil
+        local function scan_gui(root)
+            if not root or found then return end
+            local ok, descs = pcall(function() return root:GetDescendants() end)
+            if not ok then return end
+            for _, d in ipairs(descs) do
+                if d:IsA("TextLabel") then
+                    local txt = ""
+                    pcall(function() txt = tostring(d.Text or "") end)
+                    if txt:lower():find(SWING_LABEL, 1, true) then
+                        local p = d.Parent
+                        while p and not p:IsA("GuiObject") do p = p.Parent end
+                        if p then found = p; return end
+                    end
+                end
+            end
+        end
+        scan_gui(LP:FindFirstChild("PlayerGui"))
+        local okc, cg = pcall(game.GetService, game, "CoreGui")
+        if okc and cg then scan_gui(cg) end
+        scan_gui(workspace)
+        return found
     end
 
     local function ensure_swing_on()
         if swing_state_known then return false end
         local btn = find_swing_button()
         if not btn then return false end
-        click_gui_object(btn)
+        tap_button(btn)
         swing_state_known = true
         return true
     end
@@ -840,6 +854,7 @@ local function boot()
     end
 
     local function vim_click_world(world_pos)
+        if IS_MOBILE then return false end
         local sp, on = Cam:WorldToViewportPoint(world_pos)
         if not on then return false end
         local x, y = math.floor(sp.X), math.floor(sp.Y)
@@ -868,7 +883,7 @@ local function boot()
             pcall(function() hrp.AssemblyAngularVelocity = Vector3.zero end)
             if char.PivotTo then pcall(function() char:PivotTo(cf) end) end
             pcall(function() hrp.CFrame = cf end)
-            task.wait(0.08)
+            task.wait(0.07)
             hrp = get_hrp()
             if not hrp then S.ac_velocity_clamp = saved_clamp; return false end
             if (hrp.Position - cf.Position).Magnitude < 5 then
@@ -883,26 +898,47 @@ local function boot()
         return (hrp.Position - cf.Position).Magnitude < 8
     end
 
-    local function cframe_stepper(speed, dt)
-        return function(target_pos, alive, arrive_dist)
-            arrive_dist = arrive_dist or 3
-            local hrp = get_hrp(); if not hrp then return false end
-            hrp.Anchored = true
-            local t0, ok = os.clock(), false
-            while alive() do
-                if os.clock() - t0 > 60 then break end
-                hrp = get_hrp(); if not hrp then break end
-                local cur = hrp.Position
-                local delta = target_pos - cur
-                local dist = delta.Magnitude
-                if dist < arrive_dist then ok = true; break end
-                local step = math.min(speed * dt, dist)
-                hrp.CFrame = CFrame.new(cur + delta.Unit * step) * (hrp.CFrame - hrp.CFrame.Position)
-                task.wait(dt)
+    -- fly with altitude: ascend -> horizontal at altitude -> descend
+    local function cframe_fly(target_pos, alive, arrive, altitude)
+        arrive = arrive or 3
+        altitude = altitude or S.fly_height
+        local hrp = get_hrp(); if not hrp then return false end
+        hrp.Anchored = true
+        local function step_toward(dest, tol, stop_xz)
+            local t0 = os.clock()
+            while alive() and (os.clock() - t0) < 45 do
+                local h = get_hrp(); if not h then return false end
+                local cur = h.Position
+                local delta = dest - cur
+                if stop_xz then
+                    local xz = Vector3.new(delta.X, 0, delta.Z).Magnitude
+                    if xz <= tol then return true end
+                else
+                    if delta.Magnitude <= tol then return true end
+                end
+                local step = math.min(S.speed * 0.03, delta.Magnitude)
+                if step <= 0.05 then return true end
+                h.CFrame = CFrame.new(cur + delta.Unit * step) * (h.CFrame - h.CFrame.Position)
+                task.wait(0.03)
             end
-            hrp = get_hrp(); if hrp then hrp.Anchored = false end
-            return ok
+            return false
         end
+        local start_y = hrp.Position.Y
+        local above_y = math.max(start_y, target_pos.Y + altitude)
+        -- phase 1: climb vertically
+        if start_y < above_y - 2 then
+            step_toward(Vector3.new(hrp.Position.X, above_y, hrp.Position.Z), 2, false)
+        end
+        -- phase 2: horizontal to target xz at altitude
+        local h2 = get_hrp()
+        if h2 then
+            step_toward(Vector3.new(target_pos.X, h2.Position.Y, target_pos.Z), 3, true)
+        end
+        -- phase 3: descend
+        step_toward(target_pos, arrive, false)
+        local h3 = get_hrp()
+        if h3 then h3.Anchored = false end
+        return true
     end
 
     local function walk_to(target_pos, alive, arrive_dist)
@@ -926,10 +962,10 @@ local function boot()
         return false
     end
 
-    local function move_player(target_pos, alive, arrive_dist)
+    local function move_player(target_pos, alive, arrive_dist, altitude)
         if S.mode == "teleport" then return teleport_to(target_pos, alive) end
-        if S.mode == "fly"      then return cframe_stepper(S.speed, 0.03)(target_pos, alive, arrive_dist) end
-        if S.mode == "smooth"   then return cframe_stepper(S.speed, 0.05)(target_pos, alive, arrive_dist) end
+        if S.mode == "fly"      then return cframe_fly(target_pos, alive, arrive_dist, altitude or S.fly_height) end
+        if S.mode == "smooth"   then return cframe_fly(target_pos, alive, arrive_dist, altitude or S.fly_height) end
         return walk_to(target_pos, alive, arrive_dist)
     end
 
@@ -937,30 +973,32 @@ local function boot()
         return not (entry and entry.part and entry.part.Parent)
     end
 
+    local function fire_touch_pair(a_parts, b_parts)
+        if not firetouch then return false end
+        for _, ap in ipairs(a_parts) do
+            for _, bp in ipairs(b_parts) do
+                if bp.Parent then pcall(firetouch, ap, bp, 0) end
+            end
+        end
+        task.wait(0.04)
+        for _, ap in ipairs(a_parts) do
+            for _, bp in ipairs(b_parts) do
+                if bp.Parent then pcall(firetouch, ap, bp, 1) end
+            end
+        end
+        return true
+    end
+
     local function try_pickup(entry)
         if fruit_gone(entry) then return true end
         local char = get_char(); if not char then return false end
-        if firetouch and entry.parts then
-            local char_parts = grab_parts(char)
-            for _, cp in ipairs(char_parts) do
-                for _, tp in ipairs(entry.parts) do
-                    if tp.Parent then pcall(firetouch, cp, tp, 0) end
-                end
-            end
-            task.wait(0.05)
-            for _, cp in ipairs(char_parts) do
-                for _, tp in ipairs(entry.parts) do
-                    if tp.Parent then pcall(firetouch, cp, tp, 1) end
-                end
-            end
+        -- 1. firetouch with all character parts (works on mobile too)
+        if entry.parts then
+            fire_touch_pair(grab_parts(char), entry.parts)
             task.wait(0.15)
             if fruit_gone(entry) then return true end
         end
-        face_pos(entry.part.Position)
-        if vim_click_world(entry.part.Position) then
-            task.wait(0.2)
-            if fruit_gone(entry) then return true end
-        end
+        -- 2. click detector via firesignal / getconnections
         if entry.click and entry.click.Parent then
             if firesignal_fn then
                 local ok = pcall(firesignal_fn, entry.click.MouseClick)
@@ -979,11 +1017,17 @@ local function boot()
                     if fruit_gone(entry) then return true end
                 end
             end
+            local okf, cd = pcall(function() entry.click:FireClickDetector() end)
+            if okf then
+                task.wait(0.15)
+                if fruit_gone(entry) then return true end
+            end
         end
+        -- 3. proximity prompt hold
         if entry.prompt and entry.prompt.Parent then
             local ok = pcall(function()
                 entry.prompt:InputHoldBegin()
-                task.wait(math.max(entry.prompt.HoldDuration, 0.05) + 0.05)
+                task.wait(math.max(entry.prompt.HoldDuration, 0.05) + 0.08)
                 entry.prompt:InputHoldEnd()
             end)
             if ok then
@@ -991,11 +1035,20 @@ local function boot()
                 if fruit_gone(entry) then return true end
             end
         end
+        -- 4. desktop-only world click
+        if not IS_MOBILE then
+            face_pos(entry.part.Position)
+            if vim_click_world(entry.part.Position) then
+                task.wait(0.2)
+                if fruit_gone(entry) then return true end
+            end
+        end
+        -- 5. walk into fruit — natural Touched
         local hum = get_hum()
         if hum then
             local p = entry.part.Position
             pcall(function() hum:MoveTo(p) end)
-            task.wait(0.4)
+            task.wait(0.45)
             if fruit_gone(entry) then return true end
         end
         return fruit_gone(entry)
@@ -1009,8 +1062,15 @@ local function boot()
             if not alive() then return false end
             pcall(function() hum:MoveTo(p) end)
             if tool then pcall(function() tool:Activate() end) end
-            vim_click_world(p)
-            task.wait(0.25)
+            if not IS_MOBILE then vim_click_world(p) end
+            if entry.prompt and entry.prompt.Parent then
+                pcall(function()
+                    entry.prompt:InputHoldBegin()
+                    task.wait(math.max(entry.prompt.HoldDuration, 0.05) + 0.08)
+                    entry.prompt:InputHoldEnd()
+                end)
+            end
+            task.wait(0.3)
             if not entry.part.Parent then return true end
         end
         pcall(function() hum:MoveTo((get_hrp() or {Position = p}).Position) end)
@@ -1034,8 +1094,9 @@ local function boot()
         return ok
     end
 
-    local failed_trees, FAILED_CD = {}, 20
-    local failed_fruits, FAILED_FRUIT_CD = {}, 15
+    local failed_trees, FAILED_CD = {}, 15
+    local failed_fruits, FAILED_FRUIT_CD = {}, 20
+    local fruit_attempts = {}
     local zone_locked = nil
     local last_chop_pos = nil
     local last_chop_at = 0
@@ -1079,6 +1140,28 @@ local function boot()
         return data[1].zone
     end
 
+    local function best_zone_for_strength(str)
+        local counts, order = {}, {}
+        for _, t in ipairs(tree_cache) do
+            if t.part.Parent then
+                if not counts[t.zone] then order[#order + 1] = t.zone end
+                counts[t.zone] = (counts[t.zone] or 0) + 1
+            end
+        end
+        local best, best_score = nil, -math.huge
+        for _, z in ipairs(order) do
+            if S.zones[z] ~= false then
+                local req = ZONE_UNLOCK[z] or 0
+                local ok_strength = (not S.filter_strength) or str >= req
+                if ok_strength then
+                    local score = counts[z] * 1000 + req
+                    if score > best_score then best_score = score; best = z end
+                end
+            end
+        end
+        return best
+    end
+
     local function find_tree_in_zone(z, str, now)
         local hrp = get_hrp()
         local me = hrp and hrp.Position or Vector3.new(0, 0, 0)
@@ -1093,7 +1176,7 @@ local function boot()
     end
 
     local function find_fruit_near(center, radius)
-        radius = radius or 30
+        radius = radius or 40
         local now = os.clock()
         local best, best_d = nil, math.huge
         for _, f in ipairs(fruit_cache) do
@@ -1113,9 +1196,9 @@ local function boot()
         for _, f in ipairs(fruit_cache) do
             if f.part.Parent and not fruit_failed(f.model, now) then
                 local pos = f.part.Position
-                local near_p = (pos - me).Magnitude <= 15
-                local near_c = last_chop_pos and (pos - last_chop_pos).Magnitude <= 35
-                   and (now - last_chop_at) < 15
+                local near_p = (pos - me).Magnitude <= 18
+                local near_c = last_chop_pos and (pos - last_chop_pos).Magnitude <= 45
+                   and (now - last_chop_at) < 20
                 if near_p or near_c then
                     local d = (pos - me).Magnitude
                     if d < best_d then best_d = d; best = f end
@@ -1156,7 +1239,7 @@ local function boot()
                 end
             end
         end
-        local best, best_d = nil, 25
+        local best, best_d = nil, 40
         for _, a in ipairs(workspace:GetChildren()) do
             if not before_top[a] and (a:IsA("Model") or a:IsA("BasePart")) and not is_player_inst(a) then
                 local p = grab_part(a)
@@ -1173,12 +1256,29 @@ local function boot()
         return nil
     end
 
+    local function chop_strike(ctx)
+        local char = get_char(); if not char then return end
+        local tool = equip_tool()
+        face_pos(ground_point(ctx.model))
+        if tool then pcall(function() tool:Activate() end) end
+        -- touch tool parts against tree parts
+        if tool then
+            fire_touch_pair(grab_parts(tool), ctx.parts or {ctx.part})
+        end
+        -- touch character against tree
+        fire_touch_pair(grab_parts(char), ctx.parts or {ctx.part})
+        if not IS_MOBILE then
+            vim_click_world(ground_point(ctx.model))
+        end
+    end
+
     local function pick_loop(id)
         local function alive() return S.pick and S.run_id == id end
         rebuild_cache()
         ensure_swing_on()
         local phase = "idle"
         local target, chop_ctx, chop_pos, base_wait = nil, nil, nil, 0
+        local chop_last_strike = 0
 
         while alive() do
             if (cache_dirty and (os.clock() - last_rebuild) > 1.5) or (os.clock() - last_rebuild) > 4 then
@@ -1239,14 +1339,15 @@ local function boot()
                 dir = Vector3.new(dir.X, 0, dir.Z)
                 if dir.Magnitude < 0.1 then dir = Vector3.new(1, 0, 0) end
                 local dest = safe_dest(gp + dir.Unit * 2.5)
-                if move_player(dest, alive, 2.5) then
+                if move_player(dest, alive, 2.5, 14) then
                     local hrp2 = get_hrp()
                     local fdist = hrp2 and (hrp2.Position - dest).Magnitude or 999
                     if fdist < 7 then
-                        task.wait(0.08)
+                        task.wait(0.05)
                         equip_tool()
                         face_pos(gp)
                         chop_pos = gp
+                        chop_last_strike = 0
                         chop_ctx = {
                             model = target.model, part = target.part, parts = target.parts,
                             prompt = target.prompt, click = target.click,
@@ -1271,7 +1372,7 @@ local function boot()
                 local ctx = chop_ctx
                 if not ctx or not ctx.model or not ctx.model.Parent then
                     chop_ctx = nil; phase = "idle"
-                elseif os.clock() - ctx.started > 6 then
+                elseif os.clock() - ctx.started > S.wait_drop_timeout then
                     S.stat_fail_chops = S.stat_fail_chops + 1
                     S.dbg_last = "no drop"
                     failed_trees[ctx.model] = os.clock()
@@ -1279,8 +1380,14 @@ local function boot()
                     chop_ctx = nil
                     phase = "idle"
                 else
+                    -- periodic swing while waiting for drop
+                    if os.clock() - chop_last_strike > 0.35 then
+                        chop_strike(ctx)
+                        chop_last_strike = os.clock()
+                        S.stat_chops = (S.stat_chops or 0) + 1
+                    end
                     if os.clock() - last_rebuild > 0.35 then rebuild_cache() end
-                    local f = find_fruit_near(chop_pos, 30)
+                    local f = find_fruit_near(chop_pos, 40)
                     if f then
                         target, phase = f, "to_fruit"
                         S.dbg_tgt, S.dbg_tgt_pos = "dropped", f.part.Position
@@ -1300,7 +1407,7 @@ local function boot()
 
             elseif phase == "to_fruit" then
                 if not (target and target.part and target.part.Parent) then target, phase = nil, "idle"; continue end
-                move_player(target.part.Position, alive, 2.0)
+                move_player(target.part.Position, alive, 2.0, 10)
                 phase = "collect"
 
             elseif phase == "collect" then
@@ -1316,8 +1423,13 @@ local function boot()
                         S.stat_touch_fallback = S.stat_touch_fallback + 1
                         S.dbg_last = "picked:fallback"
                     else
+                        -- don't kill the tree, just short-cooldown the fruit
+                        fruit_attempts[target.model] = (fruit_attempts[target.model] or 0) + 1
+                        if fruit_attempts[target.model] >= 3 then
+                            failed_fruits[target.model] = os.clock()
+                            fruit_attempts[target.model] = nil
+                        end
                         S.stat_collect_fails = S.stat_collect_fails + 1
-                        failed_fruits[target.model] = os.clock()
                         S.dbg_last = "collect-fail:" .. tostring(ref.Name)
                         swing_state_known = false
                     end
@@ -1333,12 +1445,143 @@ local function boot()
                         move_player(S.base_cf.Position, alive, 5)
                     end
                 end
-                base_wait = os.clock() + 0.25
+                base_wait = os.clock() + 0.2
                 phase = "idle"
             else
                 phase = "idle"
             end
         end
+    end
+
+    -- ================= STEAL =================
+    local function find_carried(plr)
+        local ch = plr.Character
+        if not ch then return nil end
+        -- 1. attributes
+        for _, k in ipairs(CARRY_ATTRS) do
+            local v = ch:GetAttribute(k)
+            if typeof(v) == "string" and v ~= "" then return v end
+            local v2 = ch:GetAttribute(k)
+            if v2 == true then
+                -- bool true means carrying something, name unknown
+                local c = ch:FindFirstChild(k)
+                if c then return c.Name end
+                return "(carrying)"
+            end
+        end
+        -- 2. child objects (model/part/stringvalue) whose name hits fruit keywords
+        local ok, descs = pcall(function() return ch:GetDescendants() end)
+        if ok then
+            for _, d in ipairs(descs) do
+                if d:IsA("BasePart") or d:IsA("Model") or d:IsA("StringValue") then
+                    local nm = d.Name:lower()
+                    for _, kw in ipairs(FRUIT_KW) do
+                        if nm:find(kw, 1, true) then
+                            -- skip the tool, we only want carried fruit
+                            local is_tool = false
+                            local p = d
+                            while p and p ~= ch do
+                                if p:IsA("Tool") then is_tool = true; break end
+                                p = p.Parent
+                            end
+                            if not is_tool then return d.Name end
+                        end
+                    end
+                end
+            end
+        end
+        -- 3. non-axe tool in hand = they're holding something
+        local tool = ch:FindFirstChildOfClass("Tool")
+        if tool and not has_any(tool.Name, AXE_KW) then
+            return tool.Name
+        end
+        return nil
+    end
+
+    local function steal_loop(id)
+        local function alive() return S.steal_active and S.steal_id == id end
+        ensure_swing_on()
+        local attempts = 0
+        while alive() and attempts < 30 do
+            attempts = attempts + 1
+            local target_plr = nil
+            for _, p in ipairs(Players:GetPlayers()) do
+                if p ~= LP and p.Name == S.steal_target then target_plr = p; break end
+            end
+            if not target_plr or not target_plr.Character then
+                S.dbg_steal = "target gone"
+                break
+            end
+            local held = find_carried(target_plr)
+            if not held then
+                S.dbg_steal = "no fruit"
+                break
+            end
+            S.dbg_steal = "stealing:" .. tostring(held)
+            local ch = target_plr.Character
+            local phrp = ch and ch:FindFirstChild("HumanoidRootPart")
+            if not phrp then
+                S.dbg_steal = "no char"
+                task.wait(0.4) continue
+            end
+            S.stat_steal_attempts = S.stat_steal_attempts + 1
+            local pos = phrp.Position
+            local dest = safe_dest(pos + Vector3.new(2.5, 0, 0))
+            if not teleport_to(dest, alive) then
+                -- fallback: walk
+                walk_to(dest, alive, 2.5)
+            end
+            local tool = equip_tool()
+            face_pos(pos)
+            if tool then pcall(function() tool:Activate() end) end
+            -- touch tool and character against target
+            if tool then fire_touch_pair(grab_parts(tool), {phrp}) end
+            local cchar = get_char()
+            if cchar then fire_touch_pair(grab_parts(cchar), {phrp}) end
+            if not IS_MOBILE then vim_click_world(pos) end
+            task.wait(0.35)
+            -- look for dropped fruit near target
+            local f = find_fruit_near(pos, 25)
+            if f then
+                move_player(f.part.Position, alive, 2.0, 10)
+                if try_pickup(f) or touch_fallback(f, alive) then
+                    S.stat_steals = S.stat_steals + 1
+                    S.dbg_steal = "stolen:" .. tostring(f.part.Name)
+                end
+            else
+                local near = find_nearby_fruit()
+                if near then
+                    if try_pickup(near) or touch_fallback(near, alive) then
+                        S.stat_steals = S.stat_steals + 1
+                        S.dbg_steal = "stolen:" .. tostring(near.part.Name)
+                    end
+                end
+            end
+            -- back to steal base or home base
+            local base = S.steal_base_cf or S.base_cf
+            if base then
+                teleport_to(base.Position, alive)
+            end
+            task.wait(S.tick_delay)
+            local still = find_carried(target_plr)
+            if not still then
+                S.dbg_steal = "done"
+                break
+            end
+        end
+        S.steal_active = false
+        S.dbg_steal = "idle"
+    end
+
+    local function get_player_fruits()
+        local list = {}
+        for _, p in ipairs(Players:GetPlayers()) do
+            if p ~= LP then
+                local held = find_carried(p)
+                list[#list + 1] = { name = p.Name, fruit = held, player = p }
+            end
+        end
+        return list
     end
 
     local function get_mult_value(text)
@@ -1399,7 +1642,7 @@ local function boot()
                 if S.afk_mult then
                     for _, m in ipairs(scan_multipliers()) do
                         if not alive() then break end
-                        if click_gui_object(m.btn) then
+                        if tap_button(m.btn) then
                             S.stat_mult_clicks = S.stat_mult_clicks + 1
                             task.wait(S.afk_mult_delay)
                         end
@@ -1414,6 +1657,7 @@ local function boot()
 
     function Core.start_pick()
         if S.pick then return end
+        if S.steal_active then Core.stop_steal() end
         S.pick = true; S.run_id = S.run_id + 1
         zone_locked = nil
         last_chop_pos = nil
@@ -1433,6 +1677,7 @@ local function boot()
     function Core.set_mode(m) S.mode = m end
     function Core.set_speed(v) S.speed = v end
     function Core.set_tick_delay(v) S.tick_delay = v end
+    function Core.set_fly_height(v) S.fly_height = v end
     function Core.set_pick_mode(m) S.pick_mode = m end
     function Core.set_ground_priority(v) S.ground_priority = v end
     function Core.set_return_base(v) S.return_base = v end
@@ -1441,6 +1686,7 @@ local function boot()
     function Core.set_zone_filter(z, v) S.zones[z] = v end
     function Core.set_mutation_filter(m, v) S.mutations[m] = v end
     function Core.set_base_here() local hrp = get_hrp(); if hrp then S.base_cf = hrp.CFrame end end
+    function Core.set_steal_base_here() local hrp = get_hrp(); if hrp then S.steal_base_cf = hrp.CFrame end end
     function Core.set_invisible(v) S.invisible = v and true or false; apply_invis(S.invisible) end
     function Core.set_invis_auto(v) S.invis_auto = v and true or false end
     function Core.set_ac_bypass(v) S.ac_bypass = v and true or false end
@@ -1467,7 +1713,36 @@ local function boot()
         return list
     end
     function Core.mutations_list() return MUTATIONS end
-    function Core.stop_all() Core.stop_pick(); if S.afk then Core.toggle_afk() end end
+    function Core.stop_all()
+        Core.stop_pick()
+        Core.stop_steal()
+        if S.afk then Core.toggle_afk() end
+    end
+
+    function Core.best_zone()
+        rebuild_cache()
+        local str = get_strength()
+        local z = best_zone_for_strength(str)
+        if z then Core.set_active_zone(z) end
+        return z
+    end
+
+    function Core.get_player_fruits() return get_player_fruits() end
+
+    function Core.start_steal(username)
+        if not username or username == "" then return end
+        if S.pick then Core.stop_pick() end
+        S.steal_active = false
+        S.steal_id = S.steal_id + 1
+        S.steal_target = username
+        S.steal_active = true
+        S.dbg_steal = "start:" .. tostring(username)
+        task.spawn(steal_loop, S.steal_id)
+    end
+    function Core.stop_steal()
+        S.steal_active = false
+        S.steal_id = S.steal_id + 1
+    end
 
     return S
 end
@@ -1476,7 +1751,7 @@ local ok_boot, boot_err = pcall(boot)
 if not ok_boot then print("[SYS] core error: " .. tostring(boot_err)) end
 if not Core.state then
     Core.state = {
-        mode = "teleport", speed = 120, tick_delay = 0.5,
+        mode = "teleport", speed = 120, tick_delay = 0.5, fly_height = 28,
         pick_mode = "chop_collect", ground_priority = false, return_base = true,
         active_zone = "auto", filter_strength = false,
         invisible = false, invis_auto = false, afk = false,
@@ -1485,10 +1760,18 @@ if not Core.state then
         ac_velocity_clamp = true, ac_kick_guard = true,
         zones = {}, mutations = {},
         stat_picks = 0, stat_zone_advances = 0, stat_collect_fails = 0,
+        steal_active = false, steal_target = nil, dbg_steal = "-",
     }
 end
 if not Core.zones_list then Core.zones_list = function() return {"Apple Orchard","Banana Beach"} end end
 if not Core.mutations_list then Core.mutations_list = function() return {"Shiny","Gold"} end end
+if not Core.best_zone then Core.best_zone = function() return nil end end
+if not Core.get_player_fruits then Core.get_player_fruits = function() return {} end end
+if not Core.start_steal then Core.start_steal = function() end end
+if not Core.stop_steal then Core.stop_steal = function() end end
+if not Core.set_steal_base_here then Core.set_steal_base_here = function() end end
+if not Core.set_fly_height then Core.set_fly_height = function() end end
+if not Core.stop_all then Core.stop_all = function() end end
 
 local function build_rows()
     local function section(parent, y0, title)
@@ -1685,6 +1968,37 @@ local function build_rows()
         end
     end
 
+    local function open_steal_popup()
+        local list = Core.get_player_fruits()
+        local sc, close = make_popup("Curi buah pemain")
+        if #list == 0 then
+            new("TextLabel", {Size = UDim2.new(1, -8, 0, 24), Position = UDim2.new(0, 4, 0, 4),
+                BackgroundTransparency = 1, Text = "(tidak ada pemain lain)",
+                TextColor3 = C.brown, Font = Enum.Font.GothamBold, TextSize = 12}, sc)
+            sc.CanvasSize = UDim2.new(0, 0, 0, 40)
+            return
+        end
+        sc.CanvasSize = UDim2.new(0, 0, 0, #list * 28 + 8)
+        for i, e in ipairs(list) do
+            local fruit_txt = e.fruit and tostring(e.fruit) or "(tidak terdeteksi)"
+            local has = e.fruit ~= nil
+            local row = chunky_button(sc, {
+                Size = UDim2.new(1, -8, 0, 24), Position = UDim2.new(0, 4, 0, 4 + (i - 1) * 28),
+                BackgroundColor3 = has and C.red or C.cream3,
+                Text = e.name .. "  -  " .. fruit_txt,
+                TextColor3 = C.white,
+                Font = Enum.Font.GothamBold, TextSize = 11,
+                TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 2003,
+            })
+            new("UICorner", {CornerRadius = UDim.new(0, 6)}, row)
+            new("UIStroke", {Color = C.brown, Thickness = 2}, row)
+            row.MouseButton1Click:Connect(function()
+                close()
+                Core.start_steal(e.name)
+            end)
+        end
+    end
+
     local y = 4
     y = section(scroll, y, "GERAK")
     y = row_choice(scroll, y, "MODE", {"TP", "FLY", "HALUS", "JALAN"},
@@ -1702,6 +2016,9 @@ local function build_rows()
     y = row_slider(scroll, y, 20, 300, function() return Core.state.speed end,
         function(v) return string.format("LAJU - %.0f", v) end,
         function(v) Core.set_speed(math.floor(v)) end)
+    y = row_slider(scroll, y, 10, 80, function() return Core.state.fly_height or 28 end,
+        function(v) return string.format("KETINGGIAN TERBANG - %.0f", v) end,
+        function(v) Core.set_fly_height(math.floor(v)) end)
     y = row_slider(scroll, y, 0.1, 3, function() return Core.state.tick_delay end,
         function(v) return string.format("JEDA - %.2fs", v) end,
         function(v) Core.set_tick_delay(v) end)
@@ -1736,6 +2053,12 @@ local function build_rows()
                 btn.Text = "ZONA - " .. ((val == "auto") and "AUTO" or string.upper(val))
             end)
         end)
+    y = row_button(scroll, y, function() return "ZONA TERBAIK (kekuatan)" end, function(btn)
+        local z = Core.best_zone()
+        if z then btn.Text = "TERBAIK - " .. string.upper(z)
+        else btn.Text = "TIDAK ADA" end
+        task.delay(2, function() if btn.Parent then btn.Text = "ZONA TERBAIK (kekuatan)" end end)
+    end)
     y = row_button(scroll, y,
         function()
             local n = 0; for _, z in ipairs(Core.zones_list()) do if Core.state.zones[z] then n = n + 1 end end
@@ -1767,6 +2090,19 @@ local function build_rows()
     y = row_button(scroll, y, function() return "SIMPAN PANGKALAN" end, function(btn)
         Core.set_base_here(); btn.Text = "PANGKALAN TERSIMPAN"
         task.delay(1.5, function() if btn.Parent then btn.Text = "SIMPAN PANGKALAN" end end)
+    end)
+
+    y = section(scroll, y + 4, "CURI")
+    y = row_button(scroll, y, function() return "DAFTAR PEMAIN (curi buah)" end, function(btn)
+        open_steal_popup()
+    end)
+    y = row_button(scroll, y, function() return "SIMPAN PANGKALAN CURI" end, function(btn)
+        Core.set_steal_base_here(); btn.Text = "PANGKALAN CURI TERSIMPAN"
+        task.delay(1.5, function() if btn.Parent then btn.Text = "SIMPAN PANGKALAN CURI" end end)
+    end)
+    y = row_button(scroll, y, function() return "STOP CURI" end, function(btn)
+        Core.stop_steal(); btn.Text = "CURI DIHENTIKAN"
+        task.delay(1.5, function() if btn.Parent then btn.Text = "STOP CURI" end end)
     end)
 
     y = section(scroll, y + 4, "AMAN")
@@ -1825,7 +2161,9 @@ task.spawn(function()
     local S = Core.state
     while true do
         if not gui.Parent then pcall(function() gui.Parent = LP:WaitForChild("PlayerGui") end) end
-        if S.pick then
+        if S.steal_active then
+            statusLbl.Text = "CURI"; statusLbl.TextColor3 = C.white
+        elseif S.pick then
             statusLbl.Text = "AKTIF"; statusLbl.TextColor3 = C.white
         elseif S.afk then
             statusLbl.Text = "AFK"; statusLbl.TextColor3 = C.cream
@@ -1837,12 +2175,12 @@ task.spawn(function()
         else
             runBtn.Text = "MULAI"; runBtn.BackgroundColor3 = C.green
         end
-        footStatus.Text = string.format("ok%d z%d fail%d m:%s",
+        footStatus.Text = string.format("ok%d z%d fail%d curi%d m:%s",
             S.stat_picks or 0, S.stat_zone_advances or 0, S.stat_collect_fails or 0,
-            tostring(S.dbg_mut or "-"))
+            S.stat_steals or 0, tostring(S.dbg_mut or "-"))
         task.wait(0.5)
     end
 end)
 
 set_open(false)
-print("[SYS] siap v19")
+print("[SYS] siap v20 — mobile=" .. tostring(IS_MOBILE))
